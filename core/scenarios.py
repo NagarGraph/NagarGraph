@@ -1,0 +1,315 @@
+"""Multi-scenario generation, JSON export/import and trade-off scoring."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+
+import geopandas as gpd
+
+from core.buildings import (
+    CONCEPTUAL_DISCLAIMER,
+    BuildingAssumptions,
+    estimate_capacity,
+    generate_buildings,
+)
+from core.metrics import ScenarioMetrics, evaluate_scenario
+from core.parcels import generate_parcels
+from core.roads import generate_road_network
+
+FORMAT = "nagargraph.scenario"
+VERSION = 1
+ANGLE_STEP_B_DEG = 30.0
+SPACING_FACTOR_B = 0.8
+SPACING_FACTOR_C = 1.15
+PARK_BOOST_C_PP = 5.0
+LAYERS = ("roads", "parcels", "buildings")
+
+
+@dataclass(frozen=True)
+class BaseTargets:
+    """The user's baseline settings; every scenario is derived from these."""
+
+    spacing_m: float
+    angle_deg: float
+    pattern: str
+    residential_pct: float
+    commercial_pct: float
+    park_pct: float
+    target_population: int
+    assumptions: BuildingAssumptions = field(default_factory=BuildingAssumptions)
+    seed: int = 42
+
+
+@dataclass
+class Scenario:
+    """One fully evaluated scenario (also what a re-imported JSON file becomes)."""
+
+    scenario_id: str
+    name: str
+    inputs: dict
+    roads: gpd.GeoDataFrame
+    parcels: gpd.GeoDataFrame
+    buildings: gpd.GeoDataFrame
+    metrics: dict  # flat, JSON-safe; identical keys for every scenario
+    warnings: list[str]
+    assumptions: dict
+    disclaimer: str = CONCEPTUAL_DISCLAIMER
+    road_warning: str = ""
+
+
+# ---- Metric flattening -----------------------------------------------------
+
+
+def flatten_metrics(m: ScenarioMetrics, households: int, residential_floor_area_m2: float) -> dict:
+    """Flat, JSON-safe metric dict with a fixed set of keys."""
+    out: dict = {}
+    for d in m.landuse:
+        out[f"landuse_{d.land_use}_area_m2"] = float(d.area_m2)
+        out[f"landuse_{d.land_use}_target_pct"] = float(d.target_pct)
+        out[f"landuse_{d.land_use}_actual_pct"] = float(d.actual_pct)
+        out[f"landuse_{d.land_use}_deviation_pp"] = float(d.deviation_pp)
+    for layer, area in m.constraints.by_layer.items():
+        out[f"violation_{layer}_m2"] = float(area)
+    out["violation_total_m2"] = float(m.constraints.total_m2)
+    c = m.connectivity
+    out.update(
+        road_components=int(c.components),
+        road_nodes=int(c.nodes),
+        road_edges=int(c.edges),
+        road_intersection_nodes=int(c.intersection_nodes),
+        road_avg_degree=float(c.avg_degree),
+        road_dead_end_ratio=float(c.dead_end_ratio),
+        road_length_m=float(c.road_length_m),
+    )
+    p = m.population
+    out.update(
+        population_estimated=int(p.estimated),
+        population_target=int(p.target),
+        population_delta=int(p.delta),
+        population_delta_pct=float(p.delta_pct),
+        households=int(households),
+        residential_floor_area_m2=float(residential_floor_area_m2),
+        net_developable_area_m2=float(m.net_developable_area_m2),
+        max_feasible_population=int(m.max_feasible_population),
+        warning_count=len(m.warnings),
+    )
+    return out
+
+
+# ---- Scenario derivation and execution -------------------------------------
+
+
+def boost_park(res: float, com: float, park: float, pp: float = PARK_BOOST_C_PP):
+    """Add ``pp`` to park, trimming residential and commercial proportionally."""
+    rc = res + com
+    take = min(pp, rc)
+    if rc <= 0 or take <= 0:
+        return res, com, park
+    f = (rc - take) / rc
+    return round(res * f, 2), round(com * f, 2), round(park + take, 2)
+
+
+def derive_inputs(base: BaseTargets) -> list[tuple[str, str, dict]]:
+    """(id, name, inputs) for scenarios A, B and C."""
+    common = dict(
+        residential_pct=base.residential_pct,
+        commercial_pct=base.commercial_pct,
+        park_pct=base.park_pct,
+        target_population=int(base.target_population),
+        seed=base.seed,
+    )
+    a = dict(common, pattern=base.pattern, spacing_m=base.spacing_m, angle_deg=base.angle_deg)
+    b = dict(
+        common,
+        pattern=base.pattern,
+        spacing_m=round(base.spacing_m * SPACING_FACTOR_B, 2),
+        angle_deg=(base.angle_deg + ANGLE_STEP_B_DEG) % 180,
+    )
+    res, com, park = boost_park(base.residential_pct, base.commercial_pct, base.park_pct)
+    c = dict(
+        common,
+        pattern="offset_grid",
+        spacing_m=round(base.spacing_m * SPACING_FACTOR_C, 2),
+        angle_deg=base.angle_deg,
+        residential_pct=res,
+        commercial_pct=com,
+        park_pct=park,
+    )
+    return [
+        ("A", "Baseline Orthogonal", a),
+        ("B", "Rotated Tight Grid", b),
+        ("C", "Green-Priority Offset", c),
+    ]
+
+
+def run_scenario(
+    site_gdf: gpd.GeoDataFrame,
+    nobuild_gdf: gpd.GeoDataFrame | None,
+    scenario_id: str,
+    name: str,
+    inputs: dict,
+    assumptions: BuildingAssumptions,
+) -> Scenario:
+    """Run roads, parcels, buildings and evaluation for one set of inputs."""
+    roads, road_warning = generate_road_network(
+        site_gdf, nobuild_gdf, inputs["spacing_m"], inputs["angle_deg"], inputs["pattern"], inputs["seed"]
+    )
+    parcels = generate_parcels(
+        site_gdf, nobuild_gdf, roads,
+        inputs["residential_pct"], inputs["commercial_pct"], inputs["park_pct"],
+    )
+    buildings = generate_buildings(parcels, assumptions)
+    capacity = estimate_capacity(buildings, assumptions)
+    metrics = evaluate_scenario(
+        site_gdf, nobuild_gdf, roads, parcels, buildings,
+        {"residential": inputs["residential_pct"], "commercial": inputs["commercial_pct"], "park": inputs["park_pct"]},
+        inputs["target_population"], capacity, assumptions,
+    )
+    return Scenario(
+        scenario_id=scenario_id,
+        name=name,
+        inputs=dict(inputs),
+        roads=roads,
+        parcels=parcels,
+        buildings=buildings,
+        metrics=flatten_metrics(metrics, capacity.households, capacity.residential_floor_area_m2),
+        warnings=list(metrics.warnings),
+        assumptions=capacity.assumptions_dict,
+        disclaimer=capacity.disclaimer,
+        road_warning=road_warning,
+    )
+
+
+def generate_scenario_suite(
+    site_gdf: gpd.GeoDataFrame, nobuild_gdf: gpd.GeoDataFrame | None, base_targets: BaseTargets
+) -> list[Scenario]:
+    """Deterministically generate scenarios A (baseline), B (rotated, tighter) and C (green offset)."""
+    return [
+        run_scenario(site_gdf, nobuild_gdf, sid, name, inputs, base_targets.assumptions)
+        for sid, name, inputs in derive_inputs(base_targets)
+    ]
+
+
+# ---- JSON export / import --------------------------------------------------
+
+
+def _features(gdf: gpd.GeoDataFrame, layer: str, type_column: str | None) -> list[dict]:
+    if len(gdf) == 0:
+        return []
+    feats = json.loads(gdf.to_json(drop_id=True))["features"]
+    for f in feats:
+        props = f["properties"]
+        props["layer"] = layer
+        props["type"] = props[type_column] if type_column else layer.rstrip("s")
+    return feats
+
+
+def scenario_to_dict(s: Scenario) -> dict:
+    """JSON-safe export; ``layout`` is one FeatureCollection in EPSG:4326."""
+    features = (
+        _features(s.roads, "roads", None)
+        + _features(s.parcels, "parcels", "land_use")
+        + _features(s.buildings, "buildings", None)
+    )
+    return {
+        "format": FORMAT,
+        "version": VERSION,
+        "scenario_id": s.scenario_id,
+        "name": s.name,
+        "crs": "EPSG:4326",
+        "inputs": s.inputs,
+        "assumptions": s.assumptions,
+        "disclaimer": s.disclaimer,
+        "metrics": s.metrics,
+        "warnings": s.warnings,
+        "road_warning": s.road_warning,
+        "layout": {"type": "FeatureCollection", "features": features},
+    }
+
+
+def scenario_to_json(s: Scenario) -> str:
+    return json.dumps(scenario_to_dict(s), indent=2)
+
+
+def scenario_from_dict(d: dict) -> Scenario:
+    """Rebuild a Scenario from ``scenario_to_dict`` output."""
+    if not isinstance(d, dict) or d.get("format") != FORMAT:
+        raise ValueError("Not a NagarGraph scenario file")
+    if d.get("version") != VERSION:
+        raise ValueError(f"Unsupported scenario file version: {d.get('version')!r}")
+    try:
+        feats = d["layout"]["features"]
+        layers = {}
+        for name in LAYERS:
+            rows = [f for f in feats if f["properties"].get("layer") == name]
+            for f in rows:
+                f["properties"] = {k: v for k, v in f["properties"].items() if k not in ("layer", "type")}
+            layers[name] = (
+                gpd.GeoDataFrame.from_features(rows, crs=4326) if rows else gpd.GeoDataFrame(geometry=[], crs=4326)
+            )
+        return Scenario(
+            scenario_id=d["scenario_id"],
+            name=d["name"],
+            inputs=d["inputs"],
+            roads=layers["roads"],
+            parcels=layers["parcels"],
+            buildings=layers["buildings"],
+            metrics=d["metrics"],
+            warnings=list(d["warnings"]),
+            assumptions=d["assumptions"],
+            disclaimer=d.get("disclaimer", CONCEPTUAL_DISCLAIMER),
+            road_warning=d.get("road_warning", ""),
+        )
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"Malformed scenario file: {exc}") from exc
+
+
+def scenario_from_json(text: str | bytes) -> Scenario:
+    try:
+        return scenario_from_dict(json.loads(text))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Not valid JSON: {exc}") from exc
+
+
+# ---- Trade-off explorer ----------------------------------------------------
+
+POP_FIT_ZERO_AT_PCT = 50.0  # population fit is 0 when capacity is this far from target
+GREEN_FULL_AT_PCT = 30.0  # green score is 1 when parks cover this share of parcel area
+CRITERIA = ("population_fit", "green_space", "connectivity")
+
+
+def criterion_scores(metrics: dict) -> dict[str, float]:
+    """Each criterion on a 0-1 scale using fixed, documented formulas.
+
+    * population_fit = 1 - |capacity vs target %| / 50, floored at 0
+    * green_space    = park share of parcel area / 30%, capped at 1
+    * connectivity   = (1 / road components) x (1 - dead-end ratio)
+    """
+    comps = metrics["road_components"]
+    return {
+        "population_fit": max(0.0, 1.0 - abs(metrics["population_delta_pct"]) / POP_FIT_ZERO_AT_PCT),
+        "green_space": min(1.0, metrics["landuse_park_actual_pct"] / GREEN_FULL_AT_PCT),
+        "connectivity": (1.0 / comps) * (1.0 - metrics["road_dead_end_ratio"]) if comps else 0.0,
+    }
+
+
+def tradeoff_scores(scenarios: list[Scenario], weights: dict[str, float]) -> list[dict]:
+    """Weighted score per scenario. Weights are planner priorities, not a universal optimum."""
+    if any(w < 0 for w in weights.values()):
+        raise ValueError("weights must be non-negative")
+    total_w = sum(weights.get(c, 0.0) for c in CRITERIA)
+    rows = []
+    for s in scenarios:
+        scores = criterion_scores(s.metrics)
+        weighted = sum(weights.get(c, 0.0) * scores[c] for c in CRITERIA) / total_w if total_w else 0.0
+        rows.append(
+            {
+                "scenario_id": s.scenario_id,
+                "name": s.name,
+                **scores,
+                "weighted_score": weighted,
+                "violates_constraints": s.metrics["violation_total_m2"] > 0.01,
+            }
+        )
+    return rows

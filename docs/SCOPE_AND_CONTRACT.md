@@ -36,26 +36,41 @@ Planning targets are passed as `core.schemas.PlanningTargets`
 
 ## Output format
 
-Each scenario is a `core.schemas.ScenarioResult`, serialised via `to_dict()`:
+Each scenario is exported by `core.scenarios.scenario_to_json` and re-imported with
+`scenario_from_json` (`.json`, EPSG:4326):
 
 ```json
 {
-  "scenario_id": "string",
+  "format": "nagargraph.scenario",
+  "version": 1,
+  "scenario_id": "A",
+  "name": "Baseline Orthogonal",
   "crs": "EPSG:4326",
-  "targets": { "...": "PlanningTargets fields" },
-  "metrics": { "residential_area_m2": 0.0, "road_length_m": 0.0 },
+  "inputs": { "pattern": "orthogonal_grid", "spacing_m": 120, "angle_deg": 0,
+              "residential_pct": 50, "commercial_pct": 15, "park_pct": 15,
+              "target_population": 40000, "seed": 42 },
+  "assumptions": { "setback_m": 5.0, "residential_floors": 4, "household_size": 4.0 },
+  "disclaimer": "Conceptual estimate only. ...",
+  "metrics": { "landuse_park_actual_pct": 18.8, "violation_total_m2": 0.0,
+               "road_components": 1, "population_delta_pct": 5.27 },
   "warnings": ["string"],
+  "road_warning": "",
   "layout": { "type": "FeatureCollection", "features": [] }
 }
 ```
 
-`layout` features carry `properties.type` as one of:
+Every scenario has the same `metrics` keys: `landuse_{residential|commercial|park}_{area_m2,target_pct,actual_pct,deviation_pp}`,
+`violation_{roads|parcels|buildings|total}_m2`, `road_{components,nodes,edges,intersection_nodes,avg_degree,dead_end_ratio,length_m}`,
+`population_{estimated,target,delta,delta_pct}`, `households`, `residential_floor_area_m2`,
+`net_developable_area_m2`, `max_feasible_population` and `warning_count`.
+
+`layout` features carry `properties.layer` (`roads`, `parcels` or `buildings`) and `properties.type`:
 
 | `type` | Geometry | Meaning |
 |---|---|---|
-| `road` | LineString | Road centreline; optional `width_m` |
-| `block` | Polygon | Subdivided block; optional `land_use` |
-| `residential` / `commercial` / `green` | Polygon | Land-use parcel |
-| `no_build` | Polygon | Echoed exclusion zone |
+| `road` | LineString | Road centreline; `road_class` is `arterial` or `secondary` |
+| `residential` / `commercial` / `park` | Polygon | Land-use parcel; `area_m2` in UTM |
+| `building` | Polygon | Conceptual footprint; `floors`, `floor_area_m2` |
 
 Generated geometry must not overlap `no_build` zones and must stay within the site.
+Capacity figures are conceptual and non-regulatory.
