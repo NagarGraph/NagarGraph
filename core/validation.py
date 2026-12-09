@@ -41,26 +41,43 @@ class SiteAnalysis:
 
 
 def load_geojson(source: str | Path | bytes | dict[str, Any]) -> dict[str, Any]:
-    """Load GeoJSON from a path, JSON text/bytes or an already-parsed dict."""
+    """Load GeoJSON from a path, JSON text/bytes or an already-parsed dict.
+
+    Every failure is raised as a ``ValidationError`` with a plain-language message.
+    """
     if isinstance(source, dict):
         data = source
     else:
         try:
             if isinstance(source, Path) or (
-                isinstance(source, str) and not source.lstrip().startswith("{")
+                isinstance(source, str) and not source.lstrip().startswith(("{", "["))
+                and source.strip() != ""
             ):
                 text = Path(source).read_text(encoding="utf-8")
             elif isinstance(source, bytes):
                 text = source.decode("utf-8")
             else:
                 text = source
+        except FileNotFoundError as exc:
+            raise ValidationError("The GeoJSON file could not be found.") from exc
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ValidationError(
+                "The file could not be read as UTF-8 text. Is it really a .geojson or .json file?"
+            ) from exc
+        if not text.strip():
+            raise ValidationError("The file is empty.")
+        try:
             data = json.loads(text)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValidationError(f"Could not read GeoJSON: {exc}") from exc
+        except json.JSONDecodeError as exc:
+            raise ValidationError(
+                f"The file is not valid JSON (line {exc.lineno}, column {exc.colno}: {exc.msg})."
+            ) from exc
     if not isinstance(data, dict) or data.get("type") != "FeatureCollection":
-        raise ValidationError("GeoJSON must be a FeatureCollection")
+        raise ValidationError(
+            "The GeoJSON must be a FeatureCollection (a single bare Feature or geometry is not accepted)."
+        )
     if not isinstance(data.get("features"), list):
-        raise ValidationError("FeatureCollection has no 'features' list")
+        raise ValidationError("The FeatureCollection has no 'features' list.")
     return data
 
 

@@ -313,3 +313,98 @@ def tradeoff_scores(scenarios: list[Scenario], weights: dict[str, float]) -> lis
             }
         )
     return rows
+
+
+# ---- Comparison table and layer exports ------------------------------------
+
+_USES = ("residential", "commercial", "park")
+
+
+def comparison_rows(suite: list[Scenario]) -> list[tuple[str, str, list[str]]]:
+    """Rows of (section, metric, one display string per scenario) for the comparison table."""
+
+    def row(section, label, fn):
+        return section, label, [fn(s.metrics, s.inputs) for s in suite]
+
+    rows = [
+        row("Inputs", "Road pattern", lambda m, i: str(i["pattern"])),
+        row("Inputs", "Road spacing (m)", lambda m, i: f"{i['spacing_m']:g}"),
+        row("Inputs", "Road angle (deg)", lambda m, i: f"{i['angle_deg']:g}"),
+        row(
+            "Inputs",
+            "Residential / commercial / park input (%)",
+            lambda m, i: f"{i['residential_pct']:g} / {i['commercial_pct']:g} / {i['park_pct']:g}",
+        ),
+    ]
+    for use in _USES:
+        rows.append(
+            row(
+                "Land-use shares",
+                f"{use.capitalize()}: actual % / target %",
+                lambda m, i, u=use: f"{m[f'landuse_{u}_actual_pct']:.2f} / {m[f'landuse_{u}_target_pct']:.2f}",
+            )
+        )
+    rows += [
+        row(
+            "Land-use shares",
+            "Max deviation (pp)",
+            lambda m, i: f"{max(m[f'landuse_{u}_deviation_pp'] for u in _USES):.2f}",
+        ),
+        row("Population capacity vs target", "Estimated capacity (conceptual)", lambda m, i: f"{m['population_estimated']:,}"),
+        row("Population capacity vs target", "Target population", lambda m, i: f"{m['population_target']:,}"),
+        row(
+            "Population capacity vs target",
+            "Difference",
+            lambda m, i: f"{m['population_delta']:+,} ({m['population_delta_pct']:+.2f}%)",
+        ),
+        row("Road connectivity", "Connected components (ideal 1)", lambda m, i: str(m["road_components"])),
+        row("Road connectivity", "Intersection nodes", lambda m, i: str(m["road_intersection_nodes"])),
+        row("Road connectivity", "Total nodes", lambda m, i: str(m["road_nodes"])),
+        row("Road connectivity", "Average node degree", lambda m, i: f"{m['road_avg_degree']:.2f}"),
+        row("Road connectivity", "Dead-end ratio", lambda m, i: f"{m['road_dead_end_ratio']:.1%}"),
+        row("Road connectivity", "Road length (km)", lambda m, i: f"{m['road_length_m'] / 1000:.2f}"),
+    ]
+    for label, key in (
+        ("Roads (with right-of-way)", "roads"),
+        ("Parcels", "parcels"),
+        ("Buildings", "buildings"),
+        ("Total", "total"),
+    ):
+        rows.append(
+            row(
+                "Constraint violations (m2 inside no-build zones)",
+                label,
+                lambda m, i, k=key: f"{m[f'violation_{k}_m2']:.2f}",
+            )
+        )
+    rows.append(row("Alerts", "Warnings raised", lambda m, i: str(m["warning_count"])))
+    return rows
+
+
+def comparison_csv(suite: list[Scenario]) -> str:
+    """The comparison table as CSV text: Section, Metric, then one column per scenario."""
+    import csv
+    import io
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(["Section", "Metric"] + [f"{s.scenario_id}: {s.name}" for s in suite])
+    for section, label, values in comparison_rows(suite):
+        writer.writerow([section, label, *values])
+    return buf.getvalue()
+
+
+def layout_geojson(scenarios: Scenario | list[Scenario]) -> dict:
+    """GeoJSON FeatureCollection (EPSG:4326) of the generated layers.
+
+    Each feature gets ``scenario_id``, ``scenario_name``, ``layer`` and ``type``
+    properties, so several scenarios can share one file.
+    """
+    items = [scenarios] if isinstance(scenarios, Scenario) else list(scenarios)
+    features: list[dict] = []
+    for s in items:
+        for f in scenario_to_dict(s)["layout"]["features"]:
+            f["properties"]["scenario_id"] = s.scenario_id
+            f["properties"]["scenario_name"] = s.name
+            features.append(f)
+    return {"type": "FeatureCollection", "name": "nagargraph_layout", "features": features}

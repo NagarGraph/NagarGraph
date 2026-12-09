@@ -1,0 +1,307 @@
+# NagarGraph: User and Technical Handover
+
+This guide has two audiences. Part A is for planners and analysts who use the app. Part B is for
+the developer who maintains it. Everything here describes the code as it stands in this repository.
+
+> **Conceptual and non-regulatory.** All capacity and population figures are estimates from
+> simplified massing and stated assumptions. They are not zoning, regulatory or engineering
+> figures and must not be used for approvals, design or investment decisions.
+
+---
+
+# Part A: User guide
+
+## A1. What the app answers
+
+"Given this greenfield site and these protected areas, what could a layout look like, how well does it
+meet my land-use and population targets, and how do a few alternatives compare?"
+
+## A2. Opening the app
+
+- **Live:** Streamlit Community Cloud URL: _add the URL here once deployed_
+  (deployment steps are in [Deploying to Streamlit Community Cloud](#deploying-to-streamlit-community-cloud)).
+- **Local:** `streamlit run app.py` (see [Setup and run](#setup-and-run)).
+
+## A3. Preparing a site file
+
+A GeoJSON `FeatureCollection` in EPSG:4326 (longitude, latitude in degrees):
+
+- exactly **one** feature with `"properties": {"type": "site"}` (`Polygon` or `MultiPolygon`);
+- any number of features with `"properties": {"type": "no_build"}` for protected areas such as water
+  bodies; they are clipped to the site, and zones fully outside the site are ignored with a warning;
+- polygons must be closed, non-empty and must not cross themselves. Minor self-intersections are
+  repaired automatically when that loses less than 1% of the area; a bowtie-style crossing is rejected;
+- coordinates in metres (UTM, Web Mercator) are rejected with a message asking for lon/lat.
+
+If a file cannot be used, the app shows what is wrong and a minimal valid example. It never shows a stack trace.
+
+## A4. Sidebar controls
+
+| Control | Range / default | Effect |
+|---|---|---|
+| Mode | Single scenario / Scenario comparison | One detailed run, or three scenarios side by side |
+| GeoJSON source | Sample site / Upload | Which site to use |
+| Road pattern | `orthogonal_grid`, `offset_grid` | Street layout (see A6) |
+| Road spacing | 40 to 300 m, default 120 | Distance between streets |
+| Road angle | 0 to 180 degrees, default 0 | Rotation of the grid |
+| Land use (%) | Residential 50, Commercial 15, Park 15, Roads and utilities 20 | Must add to 100. Residential, commercial and park are applied to parcel area in those proportions; road space comes from the spacing, not from this slider |
+| Target population | 1,000 to 1,000,000, default 40,000 | What capacity is compared against |
+| Building assumptions | Setback 5 m, 4 residential floors, 3 commercial floors, household size 4.0 | Drive footprints and capacity |
+
+If the land-use sliders do not add to 100, parcels and buildings are not generated and a message says so.
+
+## A5. Single scenario view
+
+Top to bottom:
+
+1. **Alerts** (yellow callouts): see A7.
+2. **Conceptual banner**: capacity numbers are not regulatory.
+3. **Site and capacity figures**: gross, no-build and net developable area; road length; estimated
+   population, households and residential floor area.
+4. **Map**: site boundary (blue), no-build zones (red), parcels (orange residential, purple commercial,
+   green park), buildings (grey), roads (dark arterials, grey secondary streets), with a legend.
+5. **Scenario Evaluation Metrics**: land use target vs actual, constraint violations, road
+   connectivity, population vs target.
+6. **Assumptions, Formulas & Limitations**: the exact definitions (also in Part B).
+
+## A6. Scenario comparison view
+
+Scenario A uses your sidebar settings. The others are fixed variations of it:
+
+| Scenario | Name | What changes |
+|---|---|---|
+| A | Baseline Orthogonal | Your pattern, spacing and angle |
+| B | Rotated Tight Grid | Angle +30 degrees (mod 180), spacing x 0.8 |
+| C | Green-Priority Offset | `offset_grid`, spacing x 1.15, park +5 points (residential and commercial trimmed proportionally) |
+
+You get side-by-side maps (or one at a time), one table with every metric, the **Trade-Off Explorer**,
+and downloads (A8).
+
+**Trade-Off Explorer.** Three sliders (population fit, green space, connectivity; 0 to 10) weight three
+0-to-1 scores. The result is a planner-priority ranking, **not** a claim that one design is best: change
+the weights and the ranking changes. Scenarios that overlap no-build zones are flagged.
+
+## A7. Reading the alerts
+
+| Alert | Meaning | What to try |
+|---|---|---|
+| Constraint violation: N m² of roads/parcels/buildings overlaps no-build zones | Geometry intrudes into a protected area. Expected to be 0 | Report it; it indicates a defect |
+| Road network is split into N disconnected islands | Clipping to the site and no-build clearance cut the network apart | Change spacing, angle or pattern |
+| X share is N percentage points off target | Discrete parcels could not match the target within 5 pp | Adjust the mix, or accept it: whole parcels limit how precisely a share can be hit |
+| Target population is infeasible | Even the whole net area built as residential tops out below the target | Lower the target, raise floors, or use a larger site |
+| Estimated capacity is N% below the target | More than 5% short | Raise residential share or floors, or lower the target |
+| Site-level warnings (zone clipped, repaired self-intersection) | Input was adjusted | Check the input if unexpected |
+
+## A8. Downloads (comparison mode)
+
+| File | Contents |
+|---|---|
+| `nagargraph_comparison.csv` | Every metric for A, B and C (columns: Section, Metric, one per scenario) |
+| `nagargraph_scenario_<A/B/C>.json` | Inputs, metrics, warnings, assumptions, disclaimer and layers; re-import under "Load a saved scenario file" |
+| `nagargraph_layers_<A/B/C>.geojson` | Roads, parcels and buildings of one scenario |
+| `nagargraph_layers_all.geojson` | All three scenarios in one file (`scenario_id` property separates them) |
+
+## A9. Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| "This file can't be used as a site" | Follow the message and the example under it |
+| Spinner for several seconds | Scenario generation is running. Large sites or very small spacings take longer; results are cached for identical settings |
+| Very few or no roads | Spacing larger than the site, or the site is almost entirely no-build. Lower the spacing |
+| Capacity looks high | Defaults are 4 floors at up to 50% coverage; change the building assumptions |
+
+---
+
+# Part B: Technical handover
+
+## Setup and run
+
+Requirements are in `requirements.txt` (minimum versions). Developed and tested on **Python 3.14.0**
+with: geopandas 1.2.1, shapely 2.2.0, networkx 3.6.1, streamlit 1.68.0, folium 1.0.0,
+streamlit-folium 0.28.1, pytest 9.2.0 (numpy, pandas and pyproj arrive with geopandas). Other Python
+versions were not tested here.
+
+```bash
+git clone https://github.com/NagarGraph/NagarGraph
+cd NagarGraph
+python -m venv .venv
+# Windows PowerShell:  .venv\Scripts\Activate.ps1
+# macOS / Linux:       source .venv/bin/activate
+pip install -r requirements.txt
+streamlit run app.py          # http://localhost:8501
+python -m pytest              # whole suite, about 2 minutes
+python -m pytest --ignore=tests/test_app_smoke.py   # faster loop, about 1 minute
+```
+
+`pytest.ini` puts the repository root on the import path, so plain `pytest` also works.
+
+### Deploying to Streamlit Community Cloud
+
+1. Make sure the code is on the `main` branch of the GitHub repository (`NagarGraph/NagarGraph`).
+2. Sign in at <https://share.streamlit.io> with a GitHub account that can read the repository.
+3. Choose **Create app**, select the repository, branch `main`, and main file path `app.py`.
+4. Under **Advanced settings**, pick a Python version offered by the platform (this project was only
+   tested on 3.14.0, so if the build fails on a package, try the newest version offered).
+5. Deploy. Dependencies install from `requirements.txt`. Every push to `main` redeploys.
+6. Copy the app URL into the "Live app" lines of `README.md` and this guide.
+
+The app keeps no server-side state or secrets; uploaded files live only in the session.
+
+## Architecture
+
+```
+GeoJSON --> validation.py --> roads.py --> parcels.py --> buildings.py --> metrics.py
+                (site,           (road         (blocks,       (footprints,     (evaluation,
+              no-build,        centrelines)     parcels,       capacity)        warnings)
+              net area)                         land use)
+                                       \_________________ scenarios.py _________________/
+                                          (A/B/C suite, export, trade-off)      |
+                                                                              app.py (Streamlit + Folium)
+```
+
+| Module | Responsibility |
+|---|---|
+| `core/validation.py` | `load_geojson`, `analyze_site`: parse, validate, repair, clip no-build zones, area in UTM. Raises `ValidationError` with plain-language messages |
+| `core/roads.py` | `estimate_utm_crs`, `generate_road_network`: raw grid lines, clip to inset site, node, drop segments near no-build zones, classify arterial/secondary |
+| `core/parcels.py` | `extract_blocks_metric`, `subdivide_block`, `allocate_land_use`, `generate_parcels`, `landuse_breakdown` |
+| `core/buildings.py` | `BuildingAssumptions`, `generate_buildings`, `estimate_capacity` (returns number, `assumptions_dict`, disclaimer) |
+| `core/metrics.py` | `compute_*` functions and `evaluate_scenario` (metrics plus warning strings) |
+| `core/scenarios.py` | `generate_scenario_suite`, JSON round trip, `comparison_rows`/`comparison_csv`, `layout_geojson`, `tradeoff_scores` |
+| `core/schemas.py` | `PlanningTargets`, `ScenarioResult` dataclasses from the first iteration; not used by the pipeline now |
+| `app.py` | UI only; all logic lives in `core` |
+
+**CRS handling.** Everything public is EPSG:4326 (GeoDataFrames in, GeoDataFrames out). All areas and
+lengths are computed after projecting to the WGS84 UTM zone of the site centroid
+(`32600 + zone` north, `32700 + zone` south). Sites spanning several UTM zones lose accuracy toward the edges.
+
+**Determinism.** Same inputs and seed give identical output. The seed (default 42) sets the grid phase
+through `numpy.random.default_rng(seed)`; geometry lists are sorted before use. Tests assert this.
+
+**Streamlit specifics.** `cached_suite` (`st.cache_data`) caches the A/B/C suite keyed on the site
+GeoJSON text and parameter tuples. Maps are rebuilt on every rerun with `returned_objects=[]`
+so map interaction does not trigger reruns.
+
+## Input and output contracts
+
+Input and the scenario `.json` format are specified in [SCOPE_AND_CONTRACT.md](SCOPE_AND_CONTRACT.md).
+Summary of `layout` features in scenario files and layer GeoJSON:
+
+| `properties.layer` | `properties.type` | Geometry | Other properties |
+|---|---|---|---|
+| `roads` | `road` | LineString | `road_id`, `road_class`, `length_m` |
+| `parcels` | `residential` / `commercial` / `park` | Polygon | `parcel_id`, `block_id`, `land_use`, `area_m2` |
+| `buildings` | `building` | Polygon | `building_id`, `parcel_id`, `land_use`, `floors`, `footprint_area_m2`, `floor_area_m2` |
+
+Scenario files carry `"format": "nagargraph.scenario"` and `"version": 1`; import rejects other
+formats or versions with a clear error.
+
+## Metric formulas
+
+All areas in m² after projection to UTM.
+
+**Land-use deviation**
+`actual_pct(use) = 100 * area(use) / total parcel area`
+`target_pct(use) = 100 * slider(use) / (residential + commercial + park sliders)`
+`deviation_pp = abs(actual_pct - target_pct)`. Warn when `round(deviation_pp, 2) > 5`.
+
+**Constraint violation**
+`overlap(layer) = area( layer ∩ union(no_build) )` for road rights-of-way (centreline buffered 6 m
+arterial, 4 m secondary, flat caps), parcels and buildings. Warn when a layer exceeds 0.01 m².
+Prevention: roads stay 7 m from no-build zones (6 m widest half-width + 1 m), parcels 0.5 m.
+
+**Road connectivity** (NetworkX `Graph`)
+Nodes are segment end points rounded to 1 mm; edges are segments (road segments are cut at every junction).
+`components = connected components` (ideal 1; warn if > 1; 0 means no roads)
+`intersection_nodes = count(degree >= 3)`
+`avg_degree = sum(degree) / nodes = 2 * edges / nodes`
+`dead_end_ratio = count(degree == 1) / nodes` (includes streets that end at the site boundary or a clearance)
+
+**Population capacity**
+`footprint`: parcel inset by setback, fitted rectangle, scaled so footprint <= coverage x parcel area
+`floor_area = footprint * floors` (residential 4, commercial 3 by default)
+`households = residential_floor_area * efficiency / net_area_per_household`
+`population = households * household_size`
+`delta = estimate - target`, `delta_pct = 100 * delta / target`. Warn when `delta_pct < -5`.
+`max_feasible = net_area * coverage * residential_floors * efficiency / net_area_per_household * household_size`;
+a target above it is reported as infeasible instead of as a shortfall.
+
+**Trade-off scores** (0 to 1)
+`population_fit = max(0, 1 - abs(delta_pct) / 50)`
+`green_space = min(1, park_actual_pct / 30)`
+`connectivity = (1 / components) * (1 - dead_end_ratio)` (0 when there are no roads)
+`weighted = sum(w_i * score_i) / sum(w_i)`; 0 when all weights are 0.
+
+## Constants and where to change them
+
+| Constant | Value | File |
+|---|---|---|
+| Site setback for roads | 1 m | `roads.SETBACK_M` |
+| Road clearance from no-build | 7 m | `roads.CLEARANCE_M` |
+| Minimum road segment | 1 m | `roads.MIN_SEGMENT_M` |
+| Every Nth line is an arterial | 3 | `roads.ARTERIAL_EVERY` |
+| Road half-widths | 6 m / 4 m | `parcels.DEFAULT_HALF_WIDTHS_M` |
+| Parcel margin from no-build | 0.5 m | `parcels.NOBUILD_MARGIN_M` |
+| Parcel size limits | 250 to 1,600 m² | `generate_parcels` arguments |
+| Minimum block area | 250 m² | `parcels.MIN_BLOCK_AREA_M2` |
+| Building assumptions | see A4 plus coverage 0.5, efficiency 0.8, 75 m² per household | `buildings.BuildingAssumptions` |
+| Deviation / violation / population tolerances | 5 pp / 0.01 m² / 5% | `metrics.py` |
+| Scenario B / C factors | +30 deg, x0.8 / x1.15, +5 pp | `scenarios.py` |
+
+Raising a half-width above 6 m also requires raising `roads.CLEARANCE_M`, otherwise rights-of-way can
+reach no-build zones (the violation metric will show it).
+
+## Testing
+
+`python -m pytest` runs 95 tests:
+
+| File | Covers |
+|---|---|
+| `test_validation.py` | Valid site, empty/null/bowtie geometry, bounds, clipped and outside no-build zones |
+| `test_roads.py` | Containment, zero no-build crossing, pattern/angle/seed differences, repeatability, disconnected-network warning |
+| `test_parcels.py` | Parcel validity, no overlap with roads, no-build zones or each other, land-use areas vs targets, buildings and capacity |
+| `test_metrics.py` | A hand-calculated 200 m x 200 m site: exact areas, shares, 0.00 m² violation, node degrees (asserted to 2 decimals) |
+| `test_scenarios.py` | Three distinct reproducible scenarios, identical metric keys, JSON/CSV/GeoJSON export and round trip, trade-off scoring |
+| `test_edge_cases.py` | Narrow L-shaped site, 300 m x 300 m site, constraint-heavy site (45% no-build), MultiPolygon site, site with a hole, extreme spacings, fully blocked site, malformed GeoJSON |
+| `test_app_smoke.py` | Headless Streamlit runs of both modes, download buttons, friendly errors for bad site files |
+
+Edge-case outcome: the edge-site fixtures and extra probes (40 m site, 20 m strip, 99% blocked,
+sliver zones, run with warnings promoted to errors) found no Shapely empty-geometry, `MultiPolygon`
+or zero-parcel division failures; those paths were already guarded. The empty-layer map
+framing and the clearer file-error messages were added in this pass.
+
+Findings fixed earlier and worth remembering: the violation metric exposed that a 1 m road clearance
+let 12 m arterial rights-of-way reach no-build zones (up to about 390 m² across a parameter sweep); the
+clearance is now 7 m and a sweep of both patterns, spacings 40 to 300 m and angles 0 to 165 degrees shows 0 m².
+
+## Known limitations
+
+- **Greenfield only.** No existing roads, buildings, terrain, slope, flooding, soil or utilities.
+- **Regular road grids.** Two patterns, two road classes; no hierarchy optimisation, traffic or transit
+  model. Scenario B can split the network on some sites; this is reported, not prevented.
+- **Parcels.** Recursive bounding-box splitting can give irregular shapes; there are no frontage or
+  minimum plot-size by-law checks. Land use is assigned greedily, so shares differ slightly from targets.
+- **Buildings.** One rectangle per residential or commercial parcel; no FAR, parking, fire or height rules.
+- **Capacity.** Entirely assumption-driven (floors, efficiency, area per household, household size).
+  With defaults the sample site gives roughly 42,000 people on about 94 net ha, which is dense.
+- **Scenarios.** B and C are fixed variations, not an optimiser. Park boost is in slider points, so
+  with the default sliders (80% of the scale) it is a larger share of the normalised parcel area.
+- **Single no-build type.** All `no_build` zones are treated identically; no buffers by zone class.
+- **Projection.** Local UTM zone of the centroid; very large or multi-zone sites lose accuracy.
+- **Performance.** Cost grows as spacing shrinks and as the site grows; generating A/B/C for the sample
+  site takes a few seconds, more for large sites.
+
+## Maintenance notes
+
+- Add a road pattern: extend `PATTERNS` and `_raw_lines` in `core/roads.py`; add a case to
+  `test_roads.py`. Everything downstream is pattern-agnostic.
+- Add a metric: compute it in `core/metrics.py`, add it to `flatten_metrics` and `comparison_rows` in
+  `core/scenarios.py`, document it here and in `render_assumptions_panel` in `app.py`. The flat metric
+  keys must stay identical across scenarios (a test enforces this). Bump the scenario file `VERSION`
+  if the format changes incompatibly.
+- Keep the in-app panel (`render_assumptions_panel`) and this document in step.
+
+## Stretch goals (deferred)
+
+Brownfield and existing-city sites; terrain, slope and flood modelling; phased or multi-site
+development; optimisation over layouts; cost and infrastructure sizing; non-WGS84 input and
+in-app polygon drawing.

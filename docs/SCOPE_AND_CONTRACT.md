@@ -31,8 +31,10 @@ A GeoJSON `FeatureCollection` in EPSG:4326 (lon, lat). See `data/sample_site.geo
 Rules: polygons are valid, closed, and non-self-intersecting. Optional properties
 `name` and `reason` are informational.
 
-Planning targets are passed as `core.schemas.PlanningTargets`
-(population, land-use shares, max block size, minimum road width, optional seed).
+Planning targets are set in the app sidebar (or passed as `core.scenarios.BaseTargets`):
+road pattern, spacing and angle, residential / commercial / park percentages, target population,
+building assumptions and an optional seed. `core.schemas.PlanningTargets` is an earlier, currently
+unused schema kept for reference.
 
 ## Output format
 

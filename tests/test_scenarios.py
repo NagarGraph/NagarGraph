@@ -121,3 +121,38 @@ def test_tradeoff_weights(world):
     assert all(0 <= r["weighted_score"] <= 1 for r in equal)
     with pytest.raises(ValueError):
         tradeoff_scores(suite, {"population_fit": -1})
+
+
+def test_comparison_rows_and_csv(world):
+    import csv
+    import io
+
+    from core.scenarios import comparison_csv, comparison_rows
+
+    _, _, suite = world
+    rows = comparison_rows(suite)
+    assert all(len(values) == 3 for _, _, values in rows)
+    sections = {section for section, _, _ in rows}
+    assert {"Land-use shares", "Population capacity vs target", "Road connectivity"} <= sections
+    parsed = list(csv.reader(io.StringIO(comparison_csv(suite))))
+    assert parsed[0] == ["Section", "Metric", "A: Baseline Orthogonal", "B: Rotated Tight Grid", "C: Green-Priority Offset"]
+    assert len(parsed) == len(rows) + 1
+    assert all(len(r) == 5 for r in parsed)
+    by_metric = {r[1]: r[2:] for r in parsed[1:]}
+    assert by_metric["Connected components (ideal 1)"] == ["1", "2", "1"]  # matches Scenario metrics
+    assert by_metric["Road spacing (m)"] == ["120", "96", "138"]
+
+
+def test_layout_geojson_export(world):
+    from core.scenarios import layout_geojson
+
+    _, _, suite = world
+    one = layout_geojson(suite[0])
+    assert one["type"] == "FeatureCollection"
+    expected = len(suite[0].roads) + len(suite[0].parcels) + len(suite[0].buildings)
+    assert len(one["features"]) == expected
+    allfc = layout_geojson(suite)
+    assert len(allfc["features"]) == sum(len(s.roads) + len(s.parcels) + len(s.buildings) for s in suite)
+    assert {f["properties"]["scenario_id"] for f in allfc["features"]} == {"A", "B", "C"}
+    assert {f["properties"]["layer"] for f in allfc["features"]} == {"roads", "parcels", "buildings"}
+    json.dumps(allfc)  # serialisable

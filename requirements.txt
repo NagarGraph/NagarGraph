@@ -1,7 +1,7 @@
-geopandas
-shapely
-networkx
-streamlit
-folium
-streamlit-folium
-pytest
+geopandas>=1.0
+shapely>=2.0
+networkx>=3.0
+streamlit>=1.50
+folium>=0.17
+streamlit-folium>=0.22
+pytest>=8.0

@@ -1,6 +1,7 @@
 """NagarGraph Streamlit app: load a site, set parameters, evaluate and compare scenarios."""
 
 import json
+import math
 from pathlib import Path
 
 import folium
@@ -20,9 +21,11 @@ from core.metrics import evaluate_scenario
 from core.parcels import generate_parcels
 from core.roads import PATTERNS, generate_road_network
 from core.scenarios import (
-    CRITERIA,
     BaseTargets,
+    comparison_csv,
+    comparison_rows,
     generate_scenario_suite,
+    layout_geojson,
     scenario_from_json,
     scenario_to_json,
     tradeoff_scores,
@@ -55,6 +58,8 @@ def build_map(site_geom, no_build_geoms, roads, parcels, buildings, legend=True)
     else:
         layer = parcels if parcels is not None and len(parcels) else roads
         minx, miny, maxx, maxy = layer.total_bounds
+    if not all(math.isfinite(v) for v in (minx, miny, maxx, maxy)):
+        return folium.Map(location=[20.0, 78.0], zoom_start=4)  # nothing to frame
     fmap = folium.Map(location=[(miny + maxy) / 2, (minx + maxx) / 2], zoom_start=15)
     if site_geom is not None:
         folium.GeoJson(
@@ -169,7 +174,7 @@ assumptions = BuildingAssumptions(
     household_size=household_size,
 )
 
-@st.cache_data(show_spinner="Generating scenarios A, B and C...")
+@st.cache_data(show_spinner=False)
 def cached_suite(site_json, nobuild_json, base_args, assumption_args):
     site = gpd.GeoDataFrame.from_features(json.loads(site_json)["features"], crs=4326)
     nobuild = (
@@ -181,62 +186,109 @@ def cached_suite(site_json, nobuild_json, base_args, assumption_args):
     return generate_scenario_suite(site, nobuild, base)
 
 
-def comparison_table(suite):
-    """All metrics side by side, one column per scenario (values as display strings)."""
-    def row(label, fn):
-        return label, [fn(s.metrics, s.inputs) for s in suite]
+EXAMPLE_GEOJSON = """{
+  "type": "FeatureCollection",
+  "features": [
+    {"type": "Feature", "properties": {"type": "site"},
+     "geometry": {"type": "Polygon", "coordinates": [[[79.000, 21.100], [79.010, 21.100],
+                  [79.010, 21.109], [79.000, 21.109], [79.000, 21.100]]]}},
+    {"type": "Feature", "properties": {"type": "no_build", "name": "Pond"},
+     "geometry": {"type": "Polygon", "coordinates": [[[79.003, 21.103], [79.006, 21.103],
+                  [79.006, 21.105], [79.003, 21.105], [79.003, 21.103]]]}}
+  ]
+}"""
 
-    use_rows = [
-        row(
-            f"{use.capitalize()}: actual % / target %",
-            lambda m, i, u=use: f"{m[f'landuse_{u}_actual_pct']:.2f} / {m[f'landuse_{u}_target_pct']:.2f}",
+
+def show_input_error(message: str) -> None:
+    """Friendly explanation of a bad site file, with a minimal valid example."""
+    st.error(f"**This file can't be used as a site.** {message}")
+    with st.expander("What a site GeoJSON should look like", expanded=True):
+        st.markdown(
+            "- A `FeatureCollection` in **EPSG:4326** (longitude, latitude in degrees).\n"
+            "- Exactly **one** feature with `\"properties\": {\"type\": \"site\"}` and a "
+            "`Polygon` or `MultiPolygon` geometry.\n"
+            "- Optional features with `\"type\": \"no_build\"` for protected areas "
+            "(water bodies, heritage zones). They are clipped to the site.\n"
+            "- Polygons must be closed, non-empty and must not cross themselves.\n"
+            "- Coordinates in metres (for example UTM) are not accepted: reproject to lon/lat first."
         )
-        for use in ("residential", "commercial", "park")
-    ]
-    rows = [
-        ("**Inputs**", [""] * len(suite)),
-        row("Road pattern", lambda m, i: i["pattern"]),
-        row("Road spacing (m)", lambda m, i: f"{i['spacing_m']:g}"),
-        row("Road angle (°)", lambda m, i: f"{i['angle_deg']:g}"),
-        row(
-            "Residential / commercial / park input (%)",
-            lambda m, i: f"{i['residential_pct']:g} / {i['commercial_pct']:g} / {i['park_pct']:g}",
-        ),
-        ("**Land-use shares**", [""] * len(suite)),
-        *use_rows,
-        row(
-            "Max deviation (pp)",
-            lambda m, i: f"{max(m[f'landuse_{u}_deviation_pp'] for u in ('residential', 'commercial', 'park')):.2f}",
-        ),
-        ("**Population capacity vs target**", [""] * len(suite)),
-        row("Estimated capacity (conceptual)", lambda m, i: f"{m['population_estimated']:,}"),
-        row("Target population", lambda m, i: f"{m['population_target']:,}"),
-        row("Difference", lambda m, i: f"{m['population_delta']:+,} ({m['population_delta_pct']:+.2f}%)"),
-        ("**Road connectivity**", [""] * len(suite)),
-        row("Connected components (ideal 1)", lambda m, i: str(m["road_components"])),
-        row("Intersection nodes", lambda m, i: str(m["road_intersection_nodes"])),
-        row("Total nodes", lambda m, i: str(m["road_nodes"])),
-        row("Average node degree", lambda m, i: f"{m['road_avg_degree']:.2f}"),
-        row("Dead-end ratio", lambda m, i: f"{m['road_dead_end_ratio']:.1%}"),
-        row("Road length (km)", lambda m, i: f"{m['road_length_m'] / 1000:.2f}"),
-        ("**Constraint violations (m² in no-build zones)**", [""] * len(suite)),
-        row("Roads (with right-of-way)", lambda m, i: f"{m['violation_roads_m2']:.2f}"),
-        row("Parcels", lambda m, i: f"{m['violation_parcels_m2']:.2f}"),
-        row("Buildings", lambda m, i: f"{m['violation_buildings_m2']:.2f}"),
-        row("Total", lambda m, i: f"{m['violation_total_m2']:.2f}"),
-        ("**Alerts**", [""] * len(suite)),
-        row("Warnings raised", lambda m, i: str(m["warning_count"])),
-    ]
-    return pd.DataFrame(
-        {f"{s.scenario_id}: {s.name}": [r[1][k] for r in rows] for k, s in enumerate(suite)},
-        index=[r[0] for r in rows],
-    )
+        st.code(EXAMPLE_GEOJSON, language="json")
+
+
+def comparison_display(suite):
+    """Comparison table for the screen: section headings as their own rows."""
+    index, data, last = [], [], None
+    for section, label, values in comparison_rows(suite):
+        if section != last:
+            index.append(section.upper())
+            data.append([""] * len(suite))
+            last = section
+        index.append(label)
+        data.append(values)
+    return pd.DataFrame(data, index=index, columns=[f"{s.scenario_id}: {s.name}" for s in suite])
+
+
+def render_assumptions_panel():
+    """Exact metric definitions, capacity formula and limitations."""
+    a = assumptions
+    with st.expander("Assumptions, Formulas & Limitations"):
+        st.warning(CONCEPTUAL_DISCLAIMER, icon="⚠️")
+        st.markdown(
+            f"""
+#### Land-use deviation
+- Parcel areas are measured in the site's local UTM CRS (m²).
+- **Actual %** = 100 × area of that land use ÷ total parcel area.
+- **Target %** = 100 × slider value ÷ (residential + commercial + park sliders). Road space is not a
+  target: it follows from the road spacing, so the "Roads and utilities" slider only has to make the
+  sliders add up to 100.
+- **Deviation (pp)** = |Actual % − Target %|, in percentage points. An alert appears above 5 pp.
+
+#### Road connectivity (NetworkX)
+- Every road segment is an edge; its two end points (rounded to 1 mm) are nodes. Segments are cut at
+  every junction, so each junction is a node.
+- **Connected components**: 1 is ideal. More than 1 means disconnected road islands.
+- **Intersection nodes**: nodes where 3 or more segments meet (degree ≥ 3).
+- **Average node degree** = 2 × edges ÷ nodes.
+- **Dead-end ratio** = nodes of degree 1 ÷ all nodes. Streets that end at the site boundary or at a
+  no-build clearance also count as dead ends.
+
+#### Constraint violations
+- Overlap area (m²) of **road rights-of-way** (centreline buffered by 6 m for arterials and 4 m for
+  secondary streets), **parcels** and **buildings** with the `no_build` polygons.
+- Roads keep 7 m clear of no-build zones and parcels keep 0.5 m clear, so the expected value is 0 m².
+  An alert appears above 0.01 m² (projection round-off).
+
+#### Conceptual population capacity
+- **Footprint**: one rectangle per residential or commercial parcel, inset by the setback
+  (**{a.setback_m:g} m**) and scaled down if it would cover more than **{a.max_coverage:.0%}** of the parcel.
+- **Floor area** = footprint × floors (residential **{a.residential_floors}**, commercial **{a.commercial_floors}**).
+- **Households** = residential floor area × efficiency (**{a.efficiency:g}**) ÷ net area per household
+  (**{a.net_area_per_household_m2:g} m²**).
+- **Population** = households × household size (**{a.household_size:g}**).
+- **Difference** = estimate − target, also shown as a % of the target. An alert appears when capacity is
+  more than 5% below target.
+- **Infeasible target**: the upper bound is net developable area × coverage × residential floors ×
+  efficiency ÷ net area per household × household size. A target above it triggers an "infeasible" alert.
+
+#### Limitations
+- Greenfield sites only: no existing roads, buildings, terrain, slope, flooding or soil.
+- Roads are generated as one of two regular grids with two classes (arterial, secondary). There is no
+  hierarchy optimisation, traffic model or utility network.
+- Parcels come from recursive bounding-box splitting, so shapes can be irregular and are not checked
+  against minimum frontage or plot-size by-laws.
+- Buildings are single rectangles per parcel. There is no FAR, zoning, parking or fire-code check.
+- Capacity numbers depend entirely on the assumptions above and are **conceptual and non-regulatory**.
+  They must not be used for approvals, design or investment decisions.
+- Land use is allocated greedily to the nearest achievable area, so actual shares differ slightly from targets.
+- Scenarios B and C are fixed variations of your baseline (rotation, spacing, park boost). They are
+  examples, not an optimisation, and the Trade-Off Explorer weights reflect planner priorities rather
+  than one universally best design.
+"""
+        )
 
 
 def render_comparison(analysis, site_gdf, nobuild_gdf):
     st.warning(f"**Conceptual and non-regulatory.** {CONCEPTUAL_DISCLAIMER}", icon="⚠️")
-    for message in analysis.warnings:
-        st.warning(message)
     st.header("Scenario Comparison")
     st.caption(
         "A uses your sidebar settings. B rotates the grid by +30° and tightens spacing by 20%. "
@@ -252,9 +304,18 @@ def render_comparison(analysis, site_gdf, nobuild_gdf):
         assumptions.commercial_floors, assumptions.efficiency,
         assumptions.net_area_per_household_m2, assumptions.household_size, assumptions.min_footprint_m2,
     )
-    suite = cached_suite(
-        site_gdf.to_json(), nobuild_gdf.to_json() if len(nobuild_gdf) else None, base_args, assumption_args
-    )
+    try:
+        with st.spinner("Generating scenarios A, B and C (roads, parcels, buildings, metrics)..."):
+            suite = cached_suite(
+                site_gdf.to_json(), nobuild_gdf.to_json() if len(nobuild_gdf) else None,
+                base_args, assumption_args,
+            )
+    except Exception as exc:  # shown as guidance, not a stack trace
+        st.error(
+            f"**Scenario generation failed** ({type(exc).__name__}: {exc}). Try a larger road spacing, "
+            "a different angle, or check that the site is not almost entirely covered by no-build zones."
+        )
+        st.stop()
 
     for s in suite:
         for alert in s.warnings:
@@ -284,7 +345,14 @@ def render_comparison(analysis, site_gdf, nobuild_gdf):
 
     # -- metrics table
     st.subheader("All metrics side by side")
-    st.dataframe(comparison_table(suite), width="stretch")
+    st.dataframe(comparison_display(suite), width="stretch")
+    st.download_button(
+        "Download comparison table (.csv)",
+        data=comparison_csv(suite),
+        file_name="nagargraph_comparison.csv",
+        mime="text/csv",
+        key="dl_csv",
+    )
 
     # -- trade-off explorer
     st.subheader("Trade-Off Explorer")
@@ -320,22 +388,37 @@ def render_comparison(analysis, site_gdf, nobuild_gdf):
     st.bar_chart(scores.set_index("scenario_id")["weighted_score"])
     with st.expander("How the criteria are scored"):
         st.markdown(
-            "- **Population fit** = 1 − |capacity vs target %| ÷ 50, floored at 0.\\n"
-            "- **Green space** = park share of parcel area ÷ 30%, capped at 1.\\n"
-            "- **Connectivity** = (1 ÷ connected road components) × (1 − dead-end ratio).\\n"
+            "- **Population fit** = 1 − |capacity vs target %| ÷ 50, floored at 0.\n"
+            "- **Green space** = park share of parcel area ÷ 30%, capped at 1.\n"
+            "- **Connectivity** = (1 ÷ connected road components) × (1 − dead-end ratio).\n"
             "- **Weighted score** = weighted average of the three using the sliders above."
         )
 
     # -- downloads
-    st.subheader("Download scenarios")
+    st.subheader("Download scenarios and layers")
+    st.caption("Scenario .json files include inputs, metrics, warnings and layers and can be re-imported below.")
     for col, s in zip(st.columns(len(suite)), suite):
         col.download_button(
-            f"Download scenario {s.scenario_id} (.json)",
+            f"Scenario {s.scenario_id} (.json)",
             data=scenario_to_json(s),
             file_name=f"nagargraph_scenario_{s.scenario_id}.json",
             mime="application/json",
             key=f"dl_{s.scenario_id}",
         )
+        col.download_button(
+            f"Scenario {s.scenario_id} layers (.geojson)",
+            data=json.dumps(layout_geojson(s)),
+            file_name=f"nagargraph_layers_{s.scenario_id}.geojson",
+            mime="application/geo+json",
+            key=f"dl_geo_{s.scenario_id}",
+        )
+    st.download_button(
+        "All scenarios, all layers (.geojson)",
+        data=json.dumps(layout_geojson(suite)),
+        file_name="nagargraph_layers_all.geojson",
+        mime="application/geo+json",
+        key="dl_geo_all",
+    )
 
     # -- re-import
     with st.expander("Load a saved scenario file"):
@@ -344,7 +427,10 @@ def render_comparison(analysis, site_gdf, nobuild_gdf):
             try:
                 loaded = scenario_from_json(saved.getvalue())
             except ValueError as exc:
-                st.error(f"Could not load scenario: {exc}")
+                st.error(
+                    f"Could not load this scenario file: {exc}. Use a .json file downloaded from "
+                    "this app's Scenario Comparison mode."
+                )
             else:
                 m = loaded.metrics
                 st.write(
@@ -359,6 +445,8 @@ def render_comparison(analysis, site_gdf, nobuild_gdf):
                 fmap = build_map(None, [], loaded.roads, loaded.parcels, loaded.buildings, legend=False)
                 st_folium(fmap, height=420, use_container_width=True, returned_objects=[], key="loaded_map")
 
+    render_assumptions_panel()
+
 
 # ---- Main: validation and map -------------------------------------------
 if payload is None:
@@ -368,7 +456,10 @@ if payload is None:
 try:
     analysis = load_and_analyze(payload)
 except ValidationError as exc:
-    st.error(f"Invalid site: {exc}")
+    show_input_error(str(exc))
+    st.stop()
+except Exception as exc:  # anything unexpected: guidance instead of a stack trace
+    show_input_error(f"The file could not be processed ({type(exc).__name__}).")
     st.stop()
 
 for message in analysis.warnings:
@@ -383,26 +474,32 @@ if mode == "Scenario comparison":
     render_comparison(analysis, site_gdf, nobuild_gdf)
     st.stop()
 
+parcels = buildings = capacity = metrics = None
 try:
-    roads, road_warning = generate_road_network(
-        site_gdf, nobuild_gdf, road_spacing, road_angle, road_pattern
+    with st.spinner("Generating road network..."):
+        roads, road_warning = generate_road_network(
+            site_gdf, nobuild_gdf, road_spacing, road_angle, road_pattern
+        )
+    if shares_ok:
+        with st.spinner("Generating parcels, buildings and metrics..."):
+            parcels = generate_parcels(site_gdf, nobuild_gdf, roads, residential, commercial, green)
+            buildings = generate_buildings(parcels, assumptions)
+            capacity = estimate_capacity(buildings, assumptions)
+            metrics = evaluate_scenario(
+                site_gdf, nobuild_gdf, roads, parcels, buildings,
+                {"residential": residential, "commercial": commercial, "park": green},
+                int(target_population), capacity, assumptions,
+            )
+except Exception as exc:  # shown as guidance, not a stack trace
+    st.error(
+        f"**Generation failed** ({type(exc).__name__}: {exc}). Try a larger road spacing, a different "
+        "angle, or check that the site is not almost entirely covered by no-build zones."
     )
-except ValueError as exc:
-    st.error(f"Road generation failed: {exc}")
     st.stop()
+
 if road_warning:
     st.warning(road_warning)
-
-parcels = buildings = capacity = metrics = None
-if shares_ok:
-    parcels = generate_parcels(site_gdf, nobuild_gdf, roads, residential, commercial, green)
-    buildings = generate_buildings(parcels, assumptions)
-    capacity = estimate_capacity(buildings, assumptions)
-    metrics = evaluate_scenario(
-        site_gdf, nobuild_gdf, roads, parcels, buildings,
-        {"residential": residential, "commercial": commercial, "park": green},
-        int(target_population), capacity, assumptions,
-    )
+if metrics is not None:
     for alert in metrics.warnings:
         st.warning(alert, icon="🚨")
 else:
@@ -480,3 +577,5 @@ if capacity is not None:
     with st.expander("Capacity assumptions"):
         st.json(capacity.assumptions_dict)
         st.caption(capacity.disclaimer)
+
+render_assumptions_panel()
