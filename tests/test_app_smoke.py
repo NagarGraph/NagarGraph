@@ -66,3 +66,42 @@ def test_bad_site_file_shows_friendly_error_not_a_traceback(tmp_path, content, e
     assert len(at.error) == 1
     assert "can't be used as a site" in at.error[0].value
     assert expected in at.error[0].value
+
+
+def deck_state(at):
+    import json
+
+    decks = at.get("deck_gl_json_chart")
+    assert len(decks) == 1
+    spec = json.loads(decks[0].proto.json)
+    view = spec["initialViewState"]
+    return (round(view["pitch"]), round(view["zoom"], 1)), view["bearing"], [layer["id"] for layer in spec["layers"]]
+
+
+def test_3d_toggle_and_camera_presets_in_single_mode():
+    at = run_app()
+    assert len(at.get("deck_gl_json_chart")) == 0  # 2D by default
+    next(r for r in at.radio if r.label == "Map view").set_value("3D City & Street View").run()
+    assert not at.exception and not at.error
+    assert labels(at.button) == ["Bird's-Eye", "45° City Model", "Street-Level View"]
+    camera, bearing, layer_ids = deck_state(at)
+    assert camera == (55, 15.2) and bearing == 30  # oblique is the default
+    assert layer_ids[-1] == "buildings"
+    expected = {"Bird's-Eye": (0, 14.5), "Street-Level View": (80, 17.5), "45° City Model": (55, 15.2)}
+    for label, want in expected.items():
+        next(b for b in at.button if b.label == label).click().run()
+        assert not at.exception
+        assert deck_state(at)[0] == want
+    next(r for r in at.radio if r.label == "Map view").set_value("2D Map").run()
+    assert not at.exception
+    assert len(at.get("deck_gl_json_chart")) == 0
+
+
+def test_3d_view_for_a_selected_comparison_scenario():
+    at = run_app()
+    at.sidebar.radio[0].set_value("Scenario comparison").run()
+    assert not at.exception
+    next(r for r in at.radio if r.label == "Scenarios on map").set_value("C: Green-Priority Offset").run()
+    next(r for r in at.radio if r.label == "Map view").set_value("3D City & Street View").run()
+    assert not at.exception and not at.error
+    assert deck_state(at)[2][-1] == "buildings"

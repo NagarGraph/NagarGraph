@@ -58,8 +58,15 @@ Top to bottom:
 2. **Conceptual banner**: capacity numbers are not regulatory.
 3. **Site and capacity figures**: gross, no-build and net developable area; road length; estimated
    population, households and residential floor area.
-4. **Map**: site boundary (blue), no-build zones (red), parcels (orange residential, purple commercial,
-   green park), buildings (grey), roads (dark arterials, grey secondary streets), with a legend.
+4. **Map**: a **2D Map / 3D City & Street View** toggle sits above it.
+   - *2D Map*: site boundary (blue), no-build zones (red), parcels (orange residential, purple
+     commercial, green park), buildings (grey), roads (dark arterials, grey secondary streets), with a legend.
+   - *3D City & Street View*: buildings extruded to floors x 3.2 m, terracotta for residential and
+     blue-purple for commercial, over flat green parks, charcoal roads, the site outline and translucent
+     blue no-build zones. Pick a camera with the buttons: **Bird's-Eye** (straight down),
+     **45° City Model** (tilted overview) or **Street-Level View** (low eye-level view down the main
+     avenue). In every view, drag to pan, right-drag or Ctrl + drag to rotate and tilt, scroll to zoom,
+     and hover for details.
 5. **Scenario Evaluation Metrics**: land use target vs actual, constraint violations, road
    connectivity, population vs target.
 6. **Assumptions, Formulas & Limitations**: the exact definitions (also in Part B).
@@ -74,8 +81,8 @@ Scenario A uses your sidebar settings. The others are fixed variations of it:
 | B | Rotated Tight Grid | Angle +30 degrees (mod 180), spacing x 0.8 |
 | C | Green-Priority Offset | `offset_grid`, spacing x 1.15, park +5 points (residential and commercial trimmed proportionally) |
 
-You get side-by-side maps (or one at a time), one table with every metric, the **Trade-Off Explorer**,
-and downloads (A8).
+You get side-by-side maps (2D) or one scenario at a time with the same 2D / 3D toggle and camera
+buttons, one table with every metric, the **Trade-Off Explorer**, and downloads (A8).
 
 **Trade-Off Explorer.** Three sliders (population fit, green space, connectivity; 0 to 10) weight three
 0-to-1 scores. The result is a planner-priority ranking, **not** a claim that one design is best: change
@@ -109,6 +116,8 @@ the weights and the ranking changes. Scenarios that overlap no-build zones are f
 | Spinner for several seconds | Scenario generation is running. Large sites or very small spacings take longer; results are cached for identical settings |
 | Very few or no roads | Spacing larger than the site, or the site is almost entirely no-build. Lower the spacing |
 | Capacity looks high | Defaults are 4 floors at up to 50% coverage; change the building assumptions |
+| 3D view shows buildings on a blank grey background | The basemap tiles need an internet connection; the 3D layers still draw. The browser must also support WebGL |
+| 3D view is slow | Large scenarios have thousands of polygons; use a larger road spacing or the 2D map |
 
 ---
 
@@ -118,7 +127,7 @@ the weights and the ranking changes. Scenarios that overlap no-build zones are f
 
 Requirements are in `requirements.txt` (minimum versions). Developed and tested on **Python 3.14.0**
 with: geopandas 1.2.1, shapely 2.2.0, networkx 3.6.1, streamlit 1.68.0, folium 1.0.0,
-streamlit-folium 0.28.1, pytest 9.2.0 (numpy, pandas and pyproj arrive with geopandas). Other Python
+streamlit-folium 0.28.1, pydeck 0.9.3, pytest 9.2.0 (numpy, pandas and pyproj arrive with geopandas). Other Python
 versions were not tested here.
 
 ```bash
@@ -165,6 +174,7 @@ GeoJSON --> validation.py --> roads.py --> parcels.py --> buildings.py --> metri
 | `core/roads.py` | `estimate_utm_crs`, `generate_road_network`: raw grid lines, clip to inset site, node, drop segments near no-build zones, classify arterial/secondary |
 | `core/parcels.py` | `extract_blocks_metric`, `subdivide_block`, `allocate_land_use`, `generate_parcels`, `landuse_breakdown` |
 | `core/buildings.py` | `BuildingAssumptions`, `generate_buildings`, `estimate_capacity` (returns number, `assumptions_dict`, disclaimer) |
+| `core/view3d.py` | `create_3d_deck` (returns a `pydeck.Deck`), `view_state_for`, `CAMERA_PRESETS`, `building_elevation` |
 | `core/metrics.py` | `compute_*` functions and `evaluate_scenario` (metrics plus warning strings) |
 | `core/scenarios.py` | `generate_scenario_suite`, JSON round trip, `comparison_rows`/`comparison_csv`, `layout_geojson`, `tradeoff_scores` |
 | `core/schemas.py` | `PlanningTargets`, `ScenarioResult` dataclasses from the first iteration; not used by the pipeline now |
@@ -246,13 +256,16 @@ a target above it is reported as infeasible instead of as a shortfall.
 | Building assumptions | see A4 plus coverage 0.5, efficiency 0.8, 75 m² per household | `buildings.BuildingAssumptions` |
 | Deviation / violation / population tolerances | 5 pp / 0.01 m² / 5% | `metrics.py` |
 | Scenario B / C factors | +30 deg, x0.8 / x1.15, +5 pp | `scenarios.py` |
+| 3D floor height | 3.2 m per floor | `view3d.FLOOR_HEIGHT_M` |
+| 3D camera presets | birdseye (pitch 0, zoom 14.5), oblique (pitch 55, bearing 30, zoom 15.2), street level (pitch 80, bearing 45, zoom 17.5) | `view3d.CAMERA_PRESETS` |
+| 3D road widths / colours | 12 m arterial, 8 m secondary; colour constants | `view3d.py` |
 
 Raising a half-width above 6 m also requires raising `roads.CLEARANCE_M`, otherwise rights-of-way can
 reach no-build zones (the violation metric will show it).
 
 ## Testing
 
-`python -m pytest` runs 95 tests:
+`python -m pytest` runs 107 tests:
 
 | File | Covers |
 |---|---|
@@ -262,7 +275,8 @@ reach no-build zones (the violation metric will show it).
 | `test_metrics.py` | A hand-calculated 200 m x 200 m site: exact areas, shares, 0.00 m² violation, node degrees (asserted to 2 decimals) |
 | `test_scenarios.py` | Three distinct reproducible scenarios, identical metric keys, JSON/CSV/GeoJSON export and round trip, trade-off scoring |
 | `test_edge_cases.py` | Narrow L-shaped site, 300 m x 300 m site, constraint-heavy site (45% no-build), MultiPolygon site, site with a hole, extreme spacings, fully blocked site, malformed GeoJSON |
-| `test_app_smoke.py` | Headless Streamlit runs of both modes, download buttons, friendly errors for bad site files |
+| `test_view3d.py` | 3D deck layers and draw order, extrusion heights (floors x 3.2), land-use colours, camera presets, street-level alignment, missing layers, other CRS |
+| `test_app_smoke.py` | Headless Streamlit runs of both modes, download buttons, friendly errors for bad site files, 2D/3D toggle and camera buttons |
 
 Edge-case outcome: the edge-site fixtures and extra probes (40 m site, 20 m strip, 99% blocked,
 sliver zones, run with warnings promoted to errors) found no Shapely empty-geometry, `MultiPolygon`
@@ -285,6 +299,10 @@ clearance is now 7 m and a sweep of both patterns, spacings 40 to 300 m and angl
   With defaults the sample site gives roughly 42,000 people on about 94 net ha, which is dense.
 - **Scenarios.** B and C are fixed variations, not an optimiser. Park boost is in slider points, so
   with the default sliders (80% of the scale) it is a larger share of the normalised parcel area.
+- **3D view.** Heights are `floors x 3.2 m` on flat ground (no terrain). "Street level" is a low
+  camera angle you can drag around in, not a walkable first-person view. Basemap tiles are fetched
+  from the internet at view time. The street-level preset keeps pitch 80 and zoom 17.5 but turns its
+  bearing to look down the avenue nearest the site centre (45 degrees only when no roads exist).
 - **Single no-build type.** All `no_build` zones are treated identically; no buffers by zone class.
 - **Projection.** Local UTM zone of the centroid; very large or multi-zone sites lose accuracy.
 - **Performance.** Cost grows as spacing shrinks and as the site grows; generating A/B/C for the sample

@@ -5,3 +5,4 @@ streamlit>=1.50
 folium>=0.17
 streamlit-folium>=0.22
 pytest>=8.0
+pydeck>=0.9

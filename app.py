@@ -31,6 +31,16 @@ from core.scenarios import (
     tradeoff_scores,
 )
 from core.validation import ValidationError, load_and_analyze
+from core.view3d import (
+    COMMERCIAL_COLOR,
+    FLOOR_HEIGHT_M,
+    NOBUILD_LINE_COLOR,
+    PARK_COLOR,
+    RESIDENTIAL_COLOR,
+    ROAD_COLOR,
+    SITE_LINE_COLOR,
+    create_3d_deck,
+)
 
 SAMPLE_PATH = Path(__file__).parent / "data" / "sample_site.geojson"
 
@@ -228,6 +238,73 @@ def comparison_display(suite):
     return pd.DataFrame(data, index=index, columns=[f"{s.scenario_id}: {s.name}" for s in suite])
 
 
+CAMERA_BUTTONS = [
+    ("birdseye", "Bird's-Eye"),
+    ("oblique", "45° City Model"),
+    ("street_level", "Street-Level View"),
+]
+CAMERA_HELP = {
+    "birdseye": "Straight-down view of the whole site.",
+    "oblique": "Tilted city-model view.",
+    "street_level": "Low eye-level view looking down the main avenue between the buildings.",
+}
+
+
+def _hex(rgba):
+    return "#{:02x}{:02x}{:02x}".format(*rgba[:3])
+
+
+def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, buildings, height=600, suffix=""):
+    """2D / 3D toggle above the map, plus camera presets for the 3D view."""
+    cam_key = f"{prefix}_camera"
+    st.session_state.setdefault(cam_key, "oblique")
+    view = st.radio("Map view", ["2D Map", "3D City & Street View"], horizontal=True, key=f"{prefix}_view_mode")
+    if view == "2D Map":
+        fmap = build_map(analysis.site, analysis.no_build, roads, parcels, buildings)
+        st_folium(fmap, height=height, use_container_width=True, returned_objects=[], key=f"{prefix}_map_2d{suffix}")
+        return
+
+    def choose(preset):
+        st.session_state[cam_key] = preset
+
+    for col, (preset, label) in zip(st.columns(len(CAMERA_BUTTONS)), CAMERA_BUTTONS):
+        col.button(
+            label,
+            key=f"{prefix}_cam_{preset}",
+            on_click=choose,
+            args=(preset,),
+            type="primary" if st.session_state[cam_key] == preset else "secondary",
+            width="stretch",
+        )
+    preset = st.session_state[cam_key]
+    try:
+        deck = create_3d_deck(site_gdf, nobuild_gdf, roads, parcels, buildings, camera_preset=preset)
+    except Exception as exc:  # shown as guidance, not a stack trace
+        st.error(f"The 3D view could not be built ({type(exc).__name__}: {exc}). The 2D map is still available.")
+        return
+    st.pydeck_chart(deck, height=height, key=f"{prefix}_deck_{preset}{suffix}")
+    chips = [
+        ("Residential", _hex(RESIDENTIAL_COLOR)),
+        ("Commercial", _hex(COMMERCIAL_COLOR)),
+        ("Park / open space", _hex(PARK_COLOR)),
+        ("Roads", _hex(ROAD_COLOR)),
+        ("No-build zone", _hex(NOBUILD_LINE_COLOR)),
+        ("Site boundary", _hex(SITE_LINE_COLOR)),
+    ]
+    st.markdown(
+        " &nbsp; ".join(
+            f'<span style="display:inline-block;width:12px;height:12px;background:{c};'
+            f'margin-right:4px;vertical-align:middle;border:1px solid #888;"></span>{name}'
+            for name, c in chips
+        ),
+        unsafe_allow_html=True,
+    )
+    st.caption(
+        f"{CAMERA_HELP[preset]} Drag to pan, right-drag (or Ctrl + drag) to rotate and tilt, scroll to zoom. "
+        f"Building height = floors × {FLOOR_HEIGHT_M:g} m. Hover for details. Basemap tiles need an internet connection."
+    )
+
+
 def render_assumptions_panel():
     """Exact metric definitions, capacity formula and limitations."""
     a = assumptions
@@ -277,6 +354,8 @@ def render_assumptions_panel():
 - Parcels come from recursive bounding-box splitting, so shapes can be irregular and are not checked
   against minimum frontage or plot-size by-laws.
 - Buildings are single rectangles per parcel. There is no FAR, zoning, parking or fire-code check.
+  The 3D view extrudes them to floors × 3.2 m on flat ground; street level is a camera angle, not a
+  walkable model.
 - Capacity numbers depend entirely on the assumptions above and are **conceptual and non-regulatory**.
   They must not be used for approvals, design or investment decisions.
 - Land use is allocated greedily to the nearest achievable area, so actual shares differ slightly from targets.
@@ -323,7 +402,7 @@ def render_comparison(analysis, site_gdf, nobuild_gdf):
 
     # -- maps
     st.subheader("Maps")
-    view = st.radio("Map view", ["Side by side"] + [f"{s.scenario_id}: {s.name}" for s in suite], horizontal=True)
+    view = st.radio("Scenarios on map", ["Side by side"] + [f"{s.scenario_id}: {s.name}" for s in suite], horizontal=True)
     st.markdown(
         " &nbsp; ".join(
             f'<span style="display:inline-block;width:12px;height:12px;background:{c};'
@@ -338,10 +417,12 @@ def render_comparison(analysis, site_gdf, nobuild_gdf):
                 st.markdown(f"**{s.scenario_id}: {s.name}**")
                 fmap = build_map(analysis.site, analysis.no_build, s.roads, s.parcels, s.buildings, legend=False)
                 st_folium(fmap, height=420, use_container_width=True, returned_objects=[], key=f"cmp_map_{s.scenario_id}")
+        st.caption("Select a single scenario above to explore it in 3D.")
     else:
         s = next(x for x in suite if view.startswith(x.scenario_id + ":"))
-        fmap = build_map(analysis.site, analysis.no_build, s.roads, s.parcels, s.buildings, legend=False)
-        st_folium(fmap, height=600, use_container_width=True, returned_objects=[], key=f"cmp_map_sel_{s.scenario_id}")
+        render_map_view(
+            "cmp", site_gdf, nobuild_gdf, analysis, s.roads, s.parcels, s.buildings, suffix=f"_{s.scenario_id}"
+        )
 
     # -- metrics table
     st.subheader("All metrics side by side")
@@ -522,8 +603,7 @@ st.caption(
     f"Roads: {road_pattern}, {road_spacing} m spacing at {road_angle}°."
 )
 
-fmap = build_map(analysis.site, analysis.no_build, roads, parcels, buildings)
-st_folium(fmap, height=600, use_container_width=True, returned_objects=[], key="map_single")
+render_map_view("single", site_gdf, nobuild_gdf, analysis, roads, parcels, buildings)
 
 if metrics is not None:
     st.header("Scenario Evaluation Metrics")

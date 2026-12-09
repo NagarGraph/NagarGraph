@@ -53,6 +53,9 @@ Developed and tested on Python 3.14.0 with the package versions listed in
    (NetworkX), and population vs target, with plain-language warnings.
 7. **Compares** three scenarios side by side, offers a weighted Trade-Off Explorer, and exports
    JSON, GeoJSON and CSV.
+8. **Shows it in 3D**: a "2D Map" / "3D City & Street View" toggle with three camera presets
+   (Bird's-Eye, 45° City Model, Street-Level View). Buildings are extruded to `floors x 3.2 m` and
+   coloured by land use; drag, rotate and zoom with the mouse.
 
 ## Input contract (site GeoJSON)
 
@@ -107,6 +110,7 @@ core/validation.py          GeoJSON loading, validation, clipping, net area
 core/roads.py               Road network patterns and clipping
 core/parcels.py             Blocks, parcel subdivision, land-use allocation
 core/buildings.py           Footprints and conceptual population capacity
+core/view3d.py              Interactive 3D / street-level view (pydeck)
 core/metrics.py             Evaluation metrics and warnings
 core/scenarios.py           Scenario suite, JSON/CSV/GeoJSON export, trade-off scoring
 core/schemas.py             PlanningTargets / ScenarioResult dataclasses
