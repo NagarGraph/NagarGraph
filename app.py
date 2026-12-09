@@ -13,6 +13,7 @@ from streamlit_folium import st_folium
 
 from core.buildings import (
     CONCEPTUAL_DISCLAIMER,
+    FLOOR_HEIGHT_M,
     BuildingAssumptions,
     estimate_capacity,
     generate_buildings,
@@ -30,6 +31,7 @@ from core.climate import (
     evaluate_all_seasons,
 )
 from core.metrics import evaluate_scenario
+from core.prompt_parser import LLMConfig, parse_planning_prompt_ex
 from core.parcels import generate_parcels
 from core.roads import PATTERNS, generate_road_network
 from core.scenarios import (
@@ -45,7 +47,6 @@ from core.scenarios import (
 from core.validation import ValidationError, load_and_analyze
 from core.view3d import (
     COMMERCIAL_COLOR,
-    FLOOR_HEIGHT_M,
     NOBUILD_LINE_COLOR,
     PARK_COLOR,
     RESIDENTIAL_COLOR,
@@ -150,6 +151,91 @@ def build_map(site_geom, no_build_geoms, roads, parcels, buildings, legend=True,
 st.set_page_config(page_title="NagarGraph", layout="wide")
 st.title("NagarGraph")
 
+# ---- Describe your layout (plain-English prompt) --------------------------
+PROMPT_EXAMPLES = [
+    "Monsoon-resilient eco-town for 30,000 people with 30% parks",
+    "High-density commercial hub for 60,000 people with rotated grid",
+    "Low-rise suburban neighborhood with wide 150m blocks",
+]
+# prompt setting -> widget key
+_WIDGETS = {
+    "target_population": "w_target_population", "residential_pct": "w_residential", "commercial_pct": "w_commercial",
+    "park_pct": "w_green", "roads_pct": "w_roads_pct", "road_pattern": "w_road_pattern",
+    "road_spacing_m": "w_road_spacing", "road_angle_deg": "w_road_angle",
+    "residential_floors": "w_res_floors", "commercial_floors": "w_com_floors",
+}
+
+
+def _current_targets() -> dict:
+    ss = st.session_state
+    targets = {name: ss.get(widget) for name, widget in _WIDGETS.items()}
+    label = ss.get("w_season", SEASON_LABELS["all"])
+    targets["season"] = next((k for k, v in SEASON_LABELS.items() if v == label), "all")
+    return targets
+
+
+def _llm_config():
+    """Optional AI parsing: the sidebar key wins over st.secrets; both blank means built-in parser only."""
+    key = (st.session_state.get("llm_api_key_input") or "").strip()
+    base_url = model = None
+    try:
+        secrets = st.secrets
+        key = key or str(secrets.get("llm_api_key", "")).strip()
+        base_url, model = secrets.get("llm_base_url"), secrets.get("llm_model")
+    except Exception:  # no secrets file configured
+        pass
+    if not key:
+        return None
+    extra = {k: v for k, v in (("base_url", base_url), ("model", model)) if v}
+    return LLMConfig(api_key=key, **extra)
+
+
+def apply_prompt(text=None):
+    """Button callback: parse the prompt and write the result into the sidebar widgets."""
+    ss = st.session_state
+    if text is not None:
+        ss["prompt_text"] = text
+    result = parse_planning_prompt_ex(ss.get("prompt_text", ""), _current_targets(), llm_config=_llm_config())
+    for name, widget in _WIDGETS.items():
+        ss[widget] = result.targets[name]
+    ss["w_season"] = SEASON_LABELS[result.targets["season"]]
+    ss["prompt_feedback"] = {"changes": result.changes, "recognized": result.recognized, "llm_used": result.llm_used,
+                             "llm_error": result.llm_error, "toast": True}
+
+
+st.markdown("#### Describe Your Layout (Prompt)")
+st.text_area(
+    "Describe Your Layout (Prompt)",
+    key="prompt_text",
+    height=90,
+    label_visibility="collapsed",
+    placeholder="e.g. Eco-town for 50k people, 30% parks, 60% residential, tight grid rotated 45 degrees, mid-rise, monsoon",
+)
+st.button("Apply Prompt", type="primary", on_click=apply_prompt)
+chip_cols = st.columns(len(PROMPT_EXAMPLES))
+for i, (col, example) in enumerate(zip(chip_cols, PROMPT_EXAMPLES)):
+    col.button(example, key=f"chip_{i}", on_click=apply_prompt, args=(example,), use_container_width=True)
+
+_fb = st.session_state.get("prompt_feedback")
+if _fb:
+    if _fb["changes"]:
+        _lines = "\n".join(f"- {c}" for c in _fb["changes"])
+        if _fb.pop("toast", False):
+            st.toast("Layout updated:\n" + _lines, icon="✅")
+        st.success("Prompt applied. The sidebar now shows:\n" + _lines)
+    elif _fb["recognized"]:
+        st.info("Those settings were already in place, so nothing changed.")
+    else:
+        st.warning(
+            "I could not find any layout settings in that text. Try a population (\"50k people\"), land-use shares "
+            "(\"30% parks\"), a grid (\"rotated 45 degrees\", \"spacing 150m\"), building height (\"high-rise\") "
+            "or a season (\"monsoon\")."
+        )
+    if _fb.get("llm_error"):
+        st.caption(_fb["llm_error"])
+    elif _fb.get("llm_used"):
+        st.caption("AI parsing filled in details the built-in rules did not catch.")
+
 # ---- Sidebar: mode and site input ----------------------------------------
 mode = st.sidebar.radio("Mode", ["Single scenario", "Scenario comparison"])
 st.sidebar.header("Site")
@@ -164,15 +250,15 @@ else:
 
 # ---- Sidebar: parameters -------------------------------------------------
 st.sidebar.header("Road grid")
-road_pattern = st.sidebar.selectbox("Road pattern", PATTERNS)
-road_spacing = st.sidebar.slider("Road spacing (m)", 40, 300, 120, step=10)
-road_angle = st.sidebar.slider("Road angle (degrees)", 0, 180, 0, step=5)
+road_pattern = st.sidebar.selectbox("Road pattern", PATTERNS, key="w_road_pattern")
+road_spacing = st.sidebar.slider("Road spacing (m)", 40, 300, 120, step=10, key="w_road_spacing")
+road_angle = st.sidebar.slider("Road angle (degrees)", 0, 180, 0, step=5, key="w_road_angle")
 
 st.sidebar.header("Land use (%)")
-residential = st.sidebar.slider("Residential", 0, 100, 50)
-commercial = st.sidebar.slider("Commercial", 0, 100, 15)
-green = st.sidebar.slider("Park / open space", 0, 100, 15)
-roads_pct = st.sidebar.slider("Roads and utilities", 0, 100, 20)
+residential = st.sidebar.slider("Residential", 0, 100, 50, key="w_residential")
+commercial = st.sidebar.slider("Commercial", 0, 100, 15, key="w_commercial")
+green = st.sidebar.slider("Park / open space", 0, 100, 15, key="w_green")
+roads_pct = st.sidebar.slider("Roads and utilities", 0, 100, 20, key="w_roads_pct")
 total_pct = residential + commercial + green + roads_pct
 shares_ok = total_pct == 100
 if shares_ok:
@@ -187,19 +273,30 @@ st.sidebar.caption(
 
 st.sidebar.header("Targets")
 target_population = st.sidebar.number_input(
-    "Target population", min_value=1000, max_value=1_000_000, value=40_000, step=1000
+    "Target population", min_value=1000, max_value=1_000_000, value=40_000, step=1000,
+    key="w_target_population",
 )
 
 st.sidebar.header("Weather / Season")
-season_label = st.sidebar.selectbox("Weather / Season Condition", list(SEASON_LABELS.values()))
+season_label = st.sidebar.selectbox("Weather / Season Condition", list(SEASON_LABELS.values()), key="w_season")
 season = next(key for key, label in SEASON_LABELS.items() if label == season_label)
 st.sidebar.caption("Seasonal indices are conceptual heuristics. Wind is not modelled.")
 
 st.sidebar.header("Building assumptions")
 setback = st.sidebar.slider("Setback (m)", 0.0, 12.0, 5.0, step=0.5)
-res_floors = st.sidebar.slider("Residential floors", 1, 12, 4)
-com_floors = st.sidebar.slider("Commercial floors", 1, 8, 3)
+res_floors = st.sidebar.slider("Residential floors", 1, 12, 4, key="w_res_floors")
+com_floors = st.sidebar.slider("Commercial floors", 1, 8, 3, key="w_com_floors")
 household_size = st.sidebar.slider("Household size (persons)", 2.0, 7.0, 4.0, step=0.1)
+
+st.sidebar.header("Prompt parsing")
+with st.sidebar.expander("AI-assisted parsing (optional)"):
+    st.text_input("API key", type="password", key="llm_api_key_input",
+                  help="Optional. Leave blank to use the built-in parser only. You can also set llm_api_key in st.secrets.")
+    st.caption(
+        "With a key, only your prompt text (never the site or results) is sent to an OpenAI-compatible service "
+        "(set llm_base_url and llm_model in st.secrets to change it). Without a key everything stays on this machine."
+    )
+
 assumptions = BuildingAssumptions(
     setback_m=setback,
     residential_floors=res_floors,
@@ -442,7 +539,7 @@ def render_assumptions_panel():
 - Parcels come from recursive bounding-box splitting, so shapes can be irregular and are not checked
   against minimum frontage or plot-size by-laws.
 - Buildings are single rectangles per parcel. There is no FAR, zoning, parking or fire-code check.
-  The 3D view extrudes them to floors × 3.2 m on flat ground; street level is a camera angle, not a
+  The 3D view extrudes them to floors × {FLOOR_HEIGHT_M:g} m on flat ground; street level is a camera angle, not a
   walkable model.
 - Seasonal indices ignore terrain, rainfall data, soil, climate files and wind; they only compare layouts against each other.
 - Capacity numbers depend entirely on the assumptions above and are **conceptual and non-regulatory**.

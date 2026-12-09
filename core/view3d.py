@@ -185,7 +185,7 @@ def create_3d_deck(
 ) -> pdk.Deck:
     """Build the interactive 3D deck (EPSG:4326 inputs; missing layers are skipped).
 
-    Buildings are extruded to ``floors * 3.2`` m and coloured by land use. The
+    Buildings are extruded to ``floors * FLOOR_HEIGHT_M`` m and coloured by land use. The
     map supports mouse drag, rotate and zoom in every preset. ``season``
     (``"monsoon"``, ``"summer"``, ``"winter"``; ``"all"`` for none) lays a subtle
     translucent tint over the basemap: cool slate, warm daylight or pale cool light.

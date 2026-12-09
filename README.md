@@ -59,6 +59,9 @@ Developed and tested on Python 3.14.0 with the package versions listed in
 9. **Seasonal scenarios**: a *Weather / Season Condition* selector (All Seasons Overview, Monsoon, Summer,
    Winter) adds conceptual resilience indices (flood resilience, thermal comfort, open-space exposure),
    weather-specific warnings, a subtly tinted basemap, and matching rows in the comparison table.
+10. **Plain-English prompts**: type "eco-town for 50k people, 30% parks, rotated 45 degrees, mid-rise, monsoon"
+    (or click an example) and the sidebar settings update, with a list of what changed. The built-in parser
+    needs no network; an optional API key can add AI-assisted parsing.
 
 ## Input contract (site GeoJSON)
 
@@ -116,6 +119,7 @@ core/parcels.py             Blocks, parcel subdivision, land-use allocation
 core/buildings.py           Footprints and conceptual population capacity
 core/view3d.py              Interactive 3D / street-level view (pydeck)
 core/climate.py             Seasonal indices: monsoon, summer, winter (conceptual heuristics)
+core/prompt_parser.py       Plain-English prompt -> planning settings (rules first, optional AI assist)
 core/metrics.py             Evaluation metrics and warnings
 core/scenarios.py           Scenario suite, JSON/CSV/GeoJSON export, trade-off scoring
 core/schemas.py             PlanningTargets / ScenarioResult dataclasses

@@ -83,7 +83,8 @@ def test_3d_toggle_and_camera_presets_in_single_mode():
     assert len(at.get("deck_gl_json_chart")) == 0  # 2D by default
     next(r for r in at.radio if r.label == "Map view").set_value("3D City & Street View").run()
     assert not at.exception and not at.error
-    assert labels(at.button) == ["Bird's-Eye", "45° City Model", "Street-Level View"]
+    camera_buttons = [b.label for b in at.button if b.key and "_cam_" in b.key]
+    assert camera_buttons == ["Bird's-Eye", "45° City Model", "Street-Level View"]
     camera, bearing, layer_ids = deck_state(at)
     assert camera == (55, 15.2) and bearing == 30  # oblique is the default
     assert layer_ids[-1] == "buildings"
@@ -165,3 +166,91 @@ def test_season_selector_in_comparison_matrix_and_alerts():
     assert "Open-space exposure score (0-100, conceptual)" in index
     assert "Flood resilience score (0-100, conceptual)" not in index
     assert any("No seasonal warnings" in s.value for s in at.success)
+
+
+CHIP_MONSOON = "Monsoon-resilient eco-town for 30,000 people with 30% parks"
+
+
+def click(at, label):
+    next(b for b in at.button if b.label == label).click().run()
+
+
+def test_apply_prompt_updates_every_sidebar_widget():
+    at = run_app()
+    at.text_area(key="prompt_text").set_value(
+        "Eco-town for 50k people, 60% residential, 15% commercial, tight grid rotated 45 degrees, "
+        "offset pattern, mid-rise, summer heat"
+    ).run()
+    click(at, "Apply Prompt")
+    assert not at.exception and not at.error
+    ss = at.session_state
+    assert ss["w_target_population"] == 50_000
+    assert [ss["w_residential"], ss["w_commercial"], ss["w_green"], ss["w_roads_pct"]] == [60, 15, 11, 14]
+    assert (ss["w_road_pattern"], ss["w_road_angle"], ss["w_road_spacing"]) == ("offset_grid", 45, 80)
+    assert (ss["w_res_floors"], ss["w_com_floors"]) == (4, 4)
+    assert ss["w_season"] == "Summer (Peak Heat)"
+    # the rendered widgets reflect it too, and the share check is happy
+    assert at.sidebar.slider(key="w_residential").value == 60
+    assert at.sidebar.number_input(key="w_target_population").value == 50_000
+    assert at.sidebar.selectbox(key="w_season").value == "Summer (Peak Heat)"
+    assert any("sum to 100%" in s.value for s in at.sidebar.success)
+    # confirmation lists what changed
+    assert any("Set target population to 50,000" in s.value for s in at.success)
+    assert any("Layout updated" in t.value for t in at.toast)
+
+
+def test_example_chip_applies_immediately_and_fills_the_box():
+    at = run_app()
+    click(at, CHIP_MONSOON)
+    assert not at.exception and not at.error
+    assert at.text_area(key="prompt_text").value == CHIP_MONSOON
+    ss = at.session_state
+    assert ss["w_target_population"] == 30_000 and ss["w_green"] == 30
+    assert [ss["w_residential"], ss["w_commercial"], ss["w_roads_pct"]] == [41, 12, 17]
+    assert at.sidebar.selectbox(key="w_season").value == "Monsoon (Heavy Rain)"
+    assert any("Monsoon:" in s.value for s in at.subheader)  # the seasonal panel followed
+
+
+def test_all_three_chips_exist_and_run_cleanly():
+    at = run_app()
+    chips = [b.label for b in at.button if b.key and b.key.startswith("chip_")]
+    assert len(chips) == 3
+    for label in chips:
+        click(at, label)
+        assert not at.exception and not at.error
+
+
+def test_prompt_builds_on_manual_slider_changes():
+    at = run_app()
+    at.sidebar.slider(key="w_road_spacing").set_value(200).run()
+    at.text_area(key="prompt_text").set_value("30% parks").run()
+    click(at, "Apply Prompt")
+    assert at.session_state["w_road_spacing"] == 200  # untouched by a prompt that does not mention it
+    assert at.session_state["w_green"] == 30
+
+
+def test_unrecognised_prompt_warns_and_changes_nothing():
+    at = run_app()
+    at.text_area(key="prompt_text").set_value("make it nicer").run()
+    click(at, "Apply Prompt")
+    assert not at.exception
+    assert any("could not find any layout settings" in w.value for w in at.warning)
+    assert at.session_state["w_target_population"] == 40_000
+
+
+def test_repeating_a_prompt_reports_nothing_new():
+    at = run_app()
+    at.text_area(key="prompt_text").set_value("30% parks").run()
+    click(at, "Apply Prompt")
+    click(at, "Apply Prompt")
+    assert any("already in place" in i.value for i in at.info)
+
+
+def test_prompt_works_in_comparison_mode_and_api_key_box_is_optional():
+    at = run_app()
+    at.sidebar.radio[0].set_value("Scenario comparison").run()
+    click(at, CHIP_MONSOON)
+    assert not at.exception and not at.error
+    assert at.session_state["w_target_population"] == 30_000
+    assert at.sidebar.text_input(key="llm_api_key_input").proto.type == 1  # TextInput.PASSWORD
+    assert at.sidebar.text_input(key="llm_api_key_input").value == ""

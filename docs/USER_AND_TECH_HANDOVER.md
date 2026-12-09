@@ -35,6 +35,31 @@ A GeoJSON `FeatureCollection` in EPSG:4326 (longitude, latitude in degrees):
 
 If a file cannot be used, the app shows what is wrong and a minimal valid example. It never shows a stack trace.
 
+## A3b. Describing a layout in plain English
+
+At the top of the page, type a request into **Describe Your Layout (Prompt)** and press **Apply Prompt**, or
+click one of the three example chips (a chip fills the box and applies it). The sidebar widgets update straight
+away, a toast and a green box list every setting that changed, and you can keep adjusting by hand afterwards.
+
+| You can say | Understood as |
+|---|---|
+| `50k people`, `50,000 residents`, `population 35000`, `1.5 lakh people`, `2 million` | Target population (1,000 to 1,000,000; larger values are clamped and the message says so) |
+| `30% parks`, `60% residential`, `15% commercial`, `20% roads` (also housing, retail, green space) | Land-use shares. The ones you state are kept; the others are scaled in proportion to their current values so the total is exactly 100% |
+| `rotated 45 degrees`, `diagonal`, `angled` | Road angle (nearest 5 degrees, 0 to 180; no number means 45) |
+| `offset`, `staggered`, `orthogonal` | Road pattern |
+| `spacing 150m`, `wide 150m blocks`, `tight grid`, `wide blocks` | Road spacing (nearest 10 m, 40 to 300; tight = 80 m, wide = 180 m) |
+| `high-rise` or `tall` (8), `mid-rise` (4), `low-rise` or `villas` (2), `6 floors` | Residential and commercial floors (commercial is capped at 8) |
+| `monsoon`, `rain`, `flood`; `summer`, `heat`; `winter` | Weather / Season Condition (several different seasons means All Seasons Overview) |
+
+Anything you do not mention stays as it is. If the stated shares add up to more than 100% they are scaled down
+and the message says so. If nothing is recognised you get a hint and no settings change.
+
+**Optional AI-assisted parsing.** Open *Prompt parsing* in the sidebar and paste an API key, or set
+`llm_api_key` (and optionally `llm_base_url`, `llm_model`) in `.streamlit/secrets.toml` or the Cloud secrets
+panel. The built-in rules always run first; the model only fills in settings the rules missed, and its answer is
+range-checked like typed input. Only the prompt text is sent (never the site or results), over https to an
+OpenAI-compatible endpoint. With no key, or if the call fails, the built-in parser is used with no interruption.
+
 ## A4. Sidebar controls
 
 | Control | Range / default | Effect |
@@ -181,7 +206,8 @@ python -m pytest --ignore=tests/test_app_smoke.py   # faster loop, about 1 minut
 5. Deploy. Dependencies install from `requirements.txt`. Every push to `main` redeploys.
 6. Copy the app URL into the "Live app" lines of `README.md` and this guide.
 
-The app keeps no server-side state or secrets; uploaded files live only in the session.
+The app keeps no server-side state; uploaded files live only in the session. The only optional secret is an
+AI-parsing key (`llm_api_key` in Streamlit secrets); the app works fully without it.
 
 ## Architecture
 
@@ -202,6 +228,7 @@ GeoJSON --> validation.py --> roads.py --> parcels.py --> buildings.py --> metri
 | `core/parcels.py` | `extract_blocks_metric`, `subdivide_block`, `allocate_land_use`, `generate_parcels`, `landuse_breakdown` |
 | `core/buildings.py` | `BuildingAssumptions`, `generate_buildings`, `estimate_capacity` (returns number, `assumptions_dict`, disclaimer) |
 | `core/view3d.py` | `create_3d_deck` (returns a `pydeck.Deck`, optional season tint), `view_state_for`, `CAMERA_PRESETS`, `building_elevation` |
+| `core/prompt_parser.py` | `parse_planning_prompt(text, current_targets) -> (targets, changes)`, `parse_planning_prompt_ex` (also reports AI use), `rebalance_shares`, `DEFAULTS`; `app.py` applies the result to widget keys `w_*` inside button callbacks |
 | `core/climate.py` | `evaluate_seasonal_performance` (one season), `evaluate_all_seasons`, `flatten_seasonal`; every result carries `assumptions_dict` and a conceptual disclaimer |
 | `core/metrics.py` | `compute_*` functions and `evaluate_scenario` (metrics plus warning strings) |
 | `core/scenarios.py` | `generate_scenario_suite`, JSON round trip, `comparison_rows`/`comparison_csv`, `layout_geojson`, `tradeoff_scores` |
@@ -311,7 +338,7 @@ reach no-build zones (the violation metric will show it).
 
 ## Testing
 
-`python -m pytest` runs 132 tests (about 70 seconds to 2 minutes):
+`python -m pytest` runs 244 tests (about 2 to 3 minutes; the parser tests alone take a fraction of a second):
 
 | File | Covers |
 |---|---|
@@ -323,7 +350,8 @@ reach no-build zones (the violation metric will show it).
 | `test_edge_cases.py` | Narrow L-shaped site, 300 m x 300 m site, constraint-heavy site (45% no-build), MultiPolygon site, site with a hole, extreme spacings, fully blocked site, malformed GeoJSON |
 | `test_view3d.py` | 3D deck layers and draw order, extrusion heights (floors x 3.2), land-use colours, camera presets, street-level alignment, missing layers, other CRS, season tint layer |
 | `test_climate.py` | Hand-verified seasonal maths on the 200 m x 200 m site: monsoon imperviousness (7.01%) and water-buffer safety (50%), runoff warning above 65%, summer green coverage, winter aspect ratio and low-sunlight warnings, degenerate inputs |
-| `test_app_smoke.py` | Headless Streamlit runs of both modes, download buttons, friendly errors for bad site files, 2D/3D toggle and camera buttons, season selector, tints and seasonal alerts |
+| `test_prompt_parser.py` | Population formats (k, lakh, commas), share phrasings and re-balancing to exactly 100% (hand-checked 41/12/30/17 and 60/15/11/14), over-100% scaling, angle, spacing, pattern, floors, season, fallbacks to defaults, no mutation of inputs, AI path with a fake transport (rules win, failures fall back, key never leaked, http refused) |
+| `test_app_smoke.py` | Headless Streamlit runs of both modes, download buttons, friendly errors for bad site files, 2D/3D toggle and camera buttons, season selector, tints and seasonal alerts, prompt box, Apply button and example chips updating the sidebar |
 
 Edge-case outcome: the edge-site fixtures and extra probes (40 m site, 20 m strip, 99% blocked,
 sliver zones, run with warnings promoted to errors) found no Shapely empty-geometry, `MultiPolygon`
@@ -354,6 +382,10 @@ clearance is now 7 m and a sweep of both patterns, spacings 40 to 300 m and angl
   winter label says "Solar & Wind" but only solar access (aspect ratio) is scored. Water-buffer safety treats
   every no-build zone as water. The tree-strip proxy assumes trees along every road. Scores compare
   layouts with each other and are not calibrated to any standard.
+- **Prompt parser is rule-based.** It understands the phrasings in A3b, not arbitrary language: it has no notion
+  of negation ("not high-rise") or relative changes ("a bit more parks"), and it reads the first number it
+  recognises for each setting. Always check the confirmation list. AI assistance (optional) helps with unusual
+  wording but the app never depends on it; the API call has not been exercised against every provider.
 - **Single no-build type.** All `no_build` zones are treated identically; no buffers by zone class.
 - **Projection.** Local UTM zone of the centroid; very large or multi-zone sites lose accuracy.
 - **Performance.** Cost grows as spacing shrinks and as the site grows; generating A/B/C for the sample
@@ -363,6 +395,8 @@ clearance is now 7 m and a sweep of both patterns, spacings 40 to 300 m and angl
 
 - Add a road pattern: extend `PATTERNS` and `_raw_lines` in `core/roads.py`; add a case to
   `test_roads.py`. Everything downstream is pattern-agnostic.
+- Add a prompt phrase: add a pattern to `core/prompt_parser.py` and a case to `tests/test_prompt_parser.py`; a new
+  sidebar setting also needs a `w_*` key in `app.py` and an entry in `_WIDGETS`.
 - Add a seasonal index: compute it in `core/climate.py` (it is included automatically by `flatten_seasonal`),
   add a row to `SEASON_ROWS` in `core/scenarios.py`, a display in `render_seasonal_panel` in `app.py`, and
   document it above.
