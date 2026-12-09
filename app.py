@@ -4,6 +4,7 @@ from pathlib import Path
 
 import folium
 import geopandas as gpd
+import pandas as pd
 import streamlit as st
 from shapely.geometry import mapping
 from streamlit_folium import st_folium
@@ -14,7 +15,8 @@ from core.buildings import (
     estimate_capacity,
     generate_buildings,
 )
-from core.parcels import generate_parcels, landuse_breakdown
+from core.metrics import evaluate_scenario
+from core.parcels import generate_parcels
 from core.roads import PATTERNS, generate_road_network
 from core.validation import ValidationError, load_and_analyze
 
@@ -57,6 +59,11 @@ st.sidebar.caption(
     "shares are applied to the remaining parcel area in these proportions."
 )
 
+st.sidebar.header("Targets")
+target_population = st.sidebar.number_input(
+    "Target population", min_value=1000, max_value=1_000_000, value=40_000, step=1000
+)
+
 st.sidebar.header("Building assumptions")
 setback = st.sidebar.slider("Setback (m)", 0.0, 12.0, 5.0, step=0.5)
 res_floors = st.sidebar.slider("Residential floors", 1, 12, 4)
@@ -95,11 +102,18 @@ except ValueError as exc:
 if road_warning:
     st.warning(road_warning)
 
-parcels = buildings = capacity = None
+parcels = buildings = capacity = metrics = None
 if shares_ok:
     parcels = generate_parcels(site_gdf, nobuild_gdf, roads, residential, commercial, green)
     buildings = generate_buildings(parcels, assumptions)
     capacity = estimate_capacity(buildings, assumptions)
+    metrics = evaluate_scenario(
+        site_gdf, nobuild_gdf, roads, parcels, buildings,
+        {"residential": residential, "commercial": commercial, "park": green},
+        int(target_population), capacity, assumptions,
+    )
+    for alert in metrics.warnings:
+        st.warning(alert, icon="🚨")
 else:
     st.warning("Land-use shares must sum to 100% before parcels and buildings are generated.")
 
@@ -177,8 +191,9 @@ LEGEND = [
     ("Secondary road", "#666666"),
 ]
 legend_html = (
-    '<div style="position:fixed;bottom:20px;left:20px;z-index:9999;background:white;'
-    'padding:8px 12px;border:1px solid #999;border-radius:4px;font:12px sans-serif;">'
+    '<div style="position:fixed;bottom:20px;left:20px;z-index:9999;'
+    "background-color:rgba(255,255,255,0.95);color:#111111;"
+    "padding:8px 12px;border:1px solid #666;border-radius:4px;font:12px sans-serif;\">"
     "<b>Legend</b><br>"
     + "".join(
         f'<span style="display:inline-block;width:12px;height:12px;background:{c};'
@@ -191,22 +206,54 @@ fmap.get_root().html.add_child(folium.Element(legend_html))
 fmap.fit_bounds([[miny, minx], [maxy, maxx]], padding=(10, 10))
 st_folium(fmap, height=600, use_container_width=True, returned_objects=[])
 
-if parcels is not None and len(parcels):
-    st.subheader("Land-use breakdown")
-    table = landuse_breakdown(parcels, residential, commercial, green)
-    table["area_ha"] = (table["area_m2"] / 10_000).round(2)
-    table["actual_%"] = (table["share_actual"] * 100).round(1)
-    table["target_%"] = (table["share_target"] * 100).round(1)
-    st.dataframe(
-        table[["land_use", "parcels", "area_ha", "actual_%", "target_%"]],
-        hide_index=True,
-        width="stretch",
+if metrics is not None:
+    st.header("Scenario Evaluation Metrics")
+    if not metrics.warnings:
+        st.success("No constraint violations or target alerts for this scenario.")
+
+    st.subheader("Land use: target vs actual")
+    lu = pd.DataFrame(
+        [
+            {
+                "Land use": d.land_use,
+                "Area (ha)": round(d.area_m2 / 10_000, 2),
+                "Target %": round(d.target_pct, 2),
+                "Actual %": round(d.actual_pct, 2),
+                "Deviation (pp)": round(d.deviation_pp, 2),
+            }
+            for d in metrics.landuse
+        ]
     )
-    row_ha = (analysis.net_area_m2 - parcels["area_m2"].sum()) / 10_000
+    st.dataframe(lu, hide_index=True, width="stretch")
     st.caption(
-        f"Parcel area {parcels['area_m2'].sum() / 10_000:,.2f} ha; roads, rights-of-way and "
-        f"trimmed slivers account for the other {row_ha:,.2f} ha of net developable area."
+        f"Parcel area {parcels['area_m2'].sum() / 10_000:,.2f} ha of "
+        f"{metrics.net_developable_area_m2 / 10_000:,.2f} ha net developable; the rest is "
+        "road rights-of-way and trimmed slivers. Deviation is in percentage points."
     )
+
+    st.subheader("Constraint violations (overlap with no-build zones)")
+    cv = metrics.constraints
+    v1, v2, v3, v4 = st.columns(4)
+    v1.metric("Roads (with right-of-way)", f"{cv.by_layer['roads']:,.2f} m²")
+    v2.metric("Parcels", f"{cv.by_layer['parcels']:,.2f} m²")
+    v3.metric("Buildings", f"{cv.by_layer['buildings']:,.2f} m²")
+    v4.metric("Total", f"{cv.total_m2:,.2f} m²")
+
+    st.subheader("Road connectivity")
+    rc = metrics.connectivity
+    r1, r2, r3, r4, r5 = st.columns(5)
+    r1.metric("Connected components", rc.components, help="Ideal is 1")
+    r2.metric("Intersection nodes", rc.intersection_nodes, help="Nodes where 3+ segments meet")
+    r3.metric("Total nodes", rc.nodes)
+    r4.metric("Avg node degree", f"{rc.avg_degree:.2f}")
+    r5.metric("Dead-end ratio", f"{rc.dead_end_ratio:.1%}", help="Degree-1 nodes / all nodes")
+
+    st.subheader("Population capacity vs target")
+    pc = metrics.population
+    p1, p2, p3 = st.columns(3)
+    p1.metric("Estimated capacity (conceptual)", f"{pc.estimated:,}")
+    p2.metric("Target population", f"{pc.target:,}")
+    p3.metric("Difference", f"{pc.delta:+,}", delta=f"{pc.delta_pct:+.2f}%")
 if capacity is not None:
     with st.expander("Capacity assumptions"):
         st.json(capacity.assumptions_dict)

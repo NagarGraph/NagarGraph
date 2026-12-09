@@ -16,7 +16,9 @@ from core.validation import utm_crs_for
 
 PATTERNS = ("orthogonal_grid", "offset_grid")
 SETBACK_M = 1.0  # roads stay this far inside the site boundary
-CLEARANCE_M = 1.0  # roads stay this far away from no-build zones
+# Roads stay this far from no-build zones: the widest road half-width (6 m,
+# see core.parcels.DEFAULT_HALF_WIDTHS_M) plus 1 m, so rights-of-way never reach them.
+CLEARANCE_M = 7.0
 MIN_SEGMENT_M = 1.0  # drop slivers shorter than this
 ARTERIAL_EVERY = 3  # every Nth grid line is an arterial
 _SNAP_DECIMALS = 3
