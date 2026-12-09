@@ -55,7 +55,8 @@ Developed and tested on Python 3.14.0 with the package versions listed in
    JSON, GeoJSON and CSV.
 8. **Shows it in 3D**: a "2D Map" / "3D City & Street View" toggle with three camera presets
    (Bird's-Eye, 45° City Model, Street-Level View). Buildings are extruded to `floors x 3.2 m` and
-   coloured by land use; drag, rotate and zoom with the mouse.
+   coloured by land use; parks are raised emerald turf with illustrative tree canopies, roads are charcoal
+   with centre-line dashes, and no-build water has a red border; drag, rotate and zoom with the mouse.
 9. **Seasonal scenarios**: a *Weather / Season Condition* selector (All Seasons Overview, Monsoon, Summer,
    Winter) adds conceptual resilience indices (flood resilience, thermal comfort, open-space exposure),
    weather-specific warnings, a subtly tinted basemap, and matching rows in the comparison table.

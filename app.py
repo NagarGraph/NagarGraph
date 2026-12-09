@@ -425,7 +425,8 @@ def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, bui
         st.caption(f"Season view: {SEASON_LABELS[season]}. The basemap is lightly tinted to match.")
     st.caption(
         f"{CAMERA_HELP[preset]} Drag to pan, right-drag (or Ctrl + drag) to rotate and tilt, scroll to zoom. "
-        f"Building height = floors × {FLOOR_HEIGHT_M:g} m. Hover for details. Basemap tiles need an internet connection."
+        f"Building height = floors × {FLOOR_HEIGHT_M:g} m. Hover for details. Trees in parks are illustrative, not a planting plan. "
+        "Basemap tiles need an internet connection."
     )
 
 

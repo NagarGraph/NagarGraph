@@ -54,7 +54,8 @@ def test_deck_has_expected_layers_in_draw_order(world):
     assert isinstance(deck, pdk.Deck)
     assert all(isinstance(layer, pdk.Layer) for layer in deck.layers)
     ids = [layer.id for layer in deck.layers]
-    assert ids == ["site-boundary", "parcels-ground", "parks", "no-build", "roads", "buildings"]
+    assert ids == ["site-boundary", "parcels-ground", "parks", "no-build", "no-build-border", "roads",
+                   "road-centerlines", "tree-trunks", "tree-canopies", "buildings"]
     assert ids[-1] == "buildings"  # extruded buildings are drawn last, on top
     json.loads(deck.to_json())  # the whole deck serialises
 
@@ -79,22 +80,11 @@ def test_buildings_are_extruded_with_correct_elevation_and_colour(world):
     assert sorted(round(r["elevation"], 4) for r in layer.data) == expected
 
 
-def test_flat_layers_and_colours(world):
+def test_flat_ground_layers_stay_flat(world):
     site, nobuild, s = world
     layers = layers_by_id(create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings))
-    for name in ("site-boundary", "parcels-ground", "parks", "no-build"):
+    for name in ("site-boundary", "parcels-ground"):
         assert layers[name].extruded is False
-    parks = layers["parks"]
-    assert parks.get_fill_color == PARK_COLOR
-    assert PARK_COLOR[1] > PARK_COLOR[0] and PARK_COLOR[1] > PARK_COLOR[2]  # green dominant
-    assert len(parks.data) == int((s.parcels.land_use == "park").sum())
-    roads = layers["roads"]
-    assert roads.type == "PathLayer"
-    assert len(roads.data) == len(s.roads)
-    assert {r["width"] for r in roads.data} == {12.0, 8.0}
-    no_build = layers["no-build"]
-    assert len(no_build.data) == len(nobuild)
-    assert no_build.get_fill_color[3] < 255  # translucent
     ring = layers["site-boundary"].data[0]["polygon"][0]
     assert ring[0] == ring[-1] and len(ring) >= 4  # closed [lon, lat] ring
 
@@ -202,3 +192,172 @@ def test_no_tint_for_all_seasons_and_unknown_season_rejected(world):
     assert "season-tint" not in [layer.id for layer in deck.layers]
     with pytest.raises(ValueError, match="Unknown season"):
         create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings, season="autumn")
+
+
+# ---- parks, roads, water and trees (crisp street-level detail) ---------------------------------------
+
+
+def test_parks_are_raised_emerald_turf(world):
+    site, nobuild, s = world
+    parks = layers_by_id(create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings))["parks"]
+    assert PARK_COLOR == [46, 184, 92, 235]
+    assert parks.get_fill_color == PARK_COLOR
+    assert parks.extruded is True and parks.get_elevation == "@@=elevation"
+    assert len(parks.data) == int((s.parcels.land_use == "park").sum()) > 0
+    assert {r["elevation"] for r in parks.data} == {0.5}  # clears the ground plane
+    assert parks.material is False  # unlit, so the colour is exactly the specified emerald
+
+
+def test_water_is_raised_translucent_teal_with_red_hazard_border(world):
+    from core.view3d import NOBUILD_FILL_COLOR, NOBUILD_LINE_COLOR
+
+    site, nobuild, s = world
+    layers = layers_by_id(create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings))
+    water = layers["no-build"]
+    assert NOBUILD_FILL_COLOR == [30, 144, 220, 190] and water.get_fill_color == [30, 144, 220, 190]
+    assert water.extruded is True and {r["elevation"] for r in water.data} == {0.2}
+    assert len(water.data) == len(nobuild)
+    border = layers["no-build-border"]
+    assert border.type == "PathLayer" and border.get_color == NOBUILD_LINE_COLOR == [220, 38, 38, 255]
+    assert str(border.width_units) == "pixels"
+    assert len(border.data) >= len(nobuild)
+    for rec in border.data:
+        assert rec["path"][0] == rec["path"][-1]  # closed ring
+        assert {pt[2] for pt in rec["path"]} == {0.25}  # just above the water surface
+
+
+def test_roads_are_charcoal_surfaces_at_0_15_m(world):
+    from core.view3d import ROAD_COLOR
+
+    site, nobuild, s = world
+    roads = layers_by_id(create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings))["roads"]
+    assert ROAD_COLOR == [75, 82, 92, 240] and roads.get_color == ROAD_COLOR
+    assert len(roads.data) == len(s.roads)
+    assert {r["width"] for r in roads.data} == {12.0, 8.0}
+    assert {pt[2] for r in roads.data for pt in r["path"]} == {0.15}
+
+
+def test_centerline_dashes_sit_on_the_roads_at_0_25_m(world):
+    from shapely.geometry import LineString
+    from shapely.ops import unary_union
+
+    site, nobuild, s = world
+    layer = layers_by_id(create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings))["road-centerlines"]
+    assert layer.pickable is False
+    assert len(layer.data) > 100
+    assert {pt[2] for r in layer.data for pt in r["path"]} == {0.25}
+    colours = {r["road_class"]: tuple(r["color"]) for r in layer.data}
+    assert colours == {"arterial": (250, 204, 21, 255), "secondary": (255, 255, 255, 245)}  # yellow / white
+    assert all(r["width"] < 1.0 for r in layer.data)  # thin
+    utm = site.estimate_utm_crs()
+    network = unary_union(list(s.roads.to_crs(utm).geometry))
+    dashes = gpd.GeoSeries([LineString([(p[0], p[1]) for p in r["path"]]) for r in layer.data], crs=4326).to_crs(utm)
+    assert dashes.length.between(2.5, 3.5).all()  # 3 m dashes
+    assert dashes.apply(lambda g: g.distance(network)).max() < 0.25  # on the road centrelines
+
+
+def test_dash_count_is_capped_for_huge_networks(world):
+    from core import view3d
+
+    site, nobuild, s = world
+    n = len(view3d._dash_records(s.roads, site.estimate_utm_crs()))
+    assert n <= view3d.MAX_DASHES
+    old = view3d.MAX_DASHES
+    view3d.MAX_DASHES = 200
+    try:
+        assert 0 < len(view3d._dash_records(s.roads, site.estimate_utm_crs())) <= 200
+    finally:
+        view3d.MAX_DASHES = old
+
+
+def test_trees_are_hexagonal_canopies_4_5_m_tall_inside_parks(world):
+    from shapely.geometry import Point
+    from shapely.ops import unary_union
+
+    site, nobuild, s = world
+    layers = layers_by_id(create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings))
+    canopies, trunks = layers["tree-canopies"], layers["tree-trunks"]
+    assert canopies.type == "ColumnLayer" and canopies.disk_resolution == 6  # hexagon
+    assert len(canopies.data) == len(trunks.data) > 100
+    assert len(canopies.data) <= 1500
+    assert {round(r["position"][2] + r["height"], 6) for r in canopies.data} == {4.5}  # canopy tops at 4.5 m
+    assert {r["top_m"] for r in canopies.data} == {4.5}
+    assert canopies.pickable is False and trunks.pickable is False
+    greens = {tuple(r["color"]) for r in canopies.data}
+    assert len(greens) == 3 and all(g[1] > g[0] and g[1] > g[2] for g in greens)
+    # every canopy (with its full radius) lies inside a park parcel and clear of everything else
+    utm = site.estimate_utm_crs()
+    parks = unary_union(list(s.parcels[s.parcels.land_use == "park"].to_crs(utm).geometry))
+    others = unary_union(list(s.parcels[s.parcels.land_use != "park"].to_crs(utm).geometry))
+    pts = gpd.GeoSeries([Point(r["position"][0], r["position"][1]) for r in canopies.data], crs=4326).to_crs(utm)
+    assert all(parks.buffer(-2.4).contains(p) for p in pts)
+    assert min(p.distance(others) for p in pts) >= 2.4
+    assert min(p.distance(unary_union(list(s.roads.to_crs(utm).geometry))) for p in pts) >= 6.0
+    assert [r["position"][:2] for r in trunks.data] == [r["position"][:2] for r in canopies.data]
+
+
+def test_tree_scatter_is_deterministic(world):
+    site, nobuild, s = world
+    a = layers_by_id(create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings))["tree-canopies"].data
+    b = layers_by_id(create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings))["tree-canopies"].data
+    assert a == b
+
+
+def test_tree_count_is_capped_and_thin_parks_get_none(world):
+    from shapely.geometry import box
+
+    from core.view3d import MAX_TREES, tree_positions
+
+    site, _, _ = world
+    utm = site.estimate_utm_crs()
+    x0, y0, *_ = site.to_crs(utm).total_bounds
+    huge = gpd.GeoDataFrame(geometry=[box(x0, y0, x0 + 3000, y0 + 3000)], crs=utm)
+    n = len(tree_positions(huge, utm))
+    assert 0.9 * MAX_TREES < n <= 1.1 * MAX_TREES
+    thin = gpd.GeoDataFrame(geometry=[box(x0, y0, x0 + 4, y0 + 200)], crs=utm)  # 4 m wide: no room inside the edge inset
+    assert tree_positions(thin, utm) == []
+    assert tree_positions(None, utm) == [] and tree_positions(huge.iloc[0:0], utm) == []
+
+
+def test_no_tree_layers_without_parks_or_parcels(world):
+    site, nobuild, s = world
+    no_parks = s.parcels[s.parcels.land_use != "park"]
+    deck = create_3d_deck(site, nobuild, s.roads, no_parks, s.buildings)
+    ids = [layer.id for layer in deck.layers]
+    assert "tree-canopies" not in ids and "tree-trunks" not in ids
+    deck = create_3d_deck(site, nobuild, s.roads, None, s.buildings)
+    ids = [layer.id for layer in deck.layers]
+    assert not {"tree-canopies", "tree-trunks", "parks"} & set(ids)
+    json.loads(deck.to_json())
+
+
+def test_basemap_is_a_clean_light_daylight_style(world):
+    from core.view3d import BASEMAP_STYLE
+
+    site, nobuild, s = world
+    deck = create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings)
+    assert BASEMAP_STYLE == pdk.map_styles.LIGHT_NO_LABELS
+    assert deck.map_provider == "carto"
+    assert deck.map_style == pdk.map_styles.CARTO_LIGHT_NO_LABELS
+    assert "dark" not in deck.map_style
+    assert json.loads(deck.to_json())["mapStyle"] == pdk.map_styles.CARTO_LIGHT_NO_LABELS
+
+
+def test_tree_layers_sit_under_buildings_and_every_season_still_works(world):
+    site, nobuild, s = world
+    for season in ("all", "monsoon", "summer", "winter"):
+        ids = [layer.id for layer in create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings, season=season).layers]
+        assert ids.index("tree-canopies") < ids.index("buildings") == len(ids) - 1
+        assert ids.index("road-centerlines") == ids.index("roads") + 1
+
+
+def test_unit_strings_reach_the_browser_as_literals_not_expressions(world):
+    site, nobuild, s = world
+    spec = json.loads(create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings).to_json())
+    units = {layer["id"]: layer["widthUnits"] for layer in spec["layers"] if "widthUnits" in layer}
+    assert units == {"no-build-border": "pixels", "roads": "meters", "road-centerlines": "meters"}
+    for layer in spec["layers"]:  # no accessor may point at a bare unit word or a colour name
+        for key, value in layer.items():
+            if isinstance(value, str) and value.startswith("@@="):
+                assert value[3:] in {"polygon", "path", "fill_color", "elevation", "width", "color", "position", "height"}, (
+                    layer["id"], key, value)

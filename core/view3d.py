@@ -1,9 +1,13 @@
 """Interactive 3D and street-level view of a scenario, built with pydeck.
 
-Layers are drawn bottom to top: site boundary, ground tint for built parcels,
-parks, no-build zones, roads, then extruded buildings. The flat layers disable
-depth testing so they stack in draw order instead of flickering where they
-share the ground plane.
+Layers are drawn bottom to top: site boundary, ground tint for built parcels
+(both flat, with depth testing off so they stack in draw order), then thin
+raised layers that read clearly at street level: park turf (0.5 m), no-build
+water (0.2 m) with a red hazard border, road surfaces (0.15 m) with centre-line
+dashes (0.25 m), illustrative tree canopies (4.5 m) inside parks, and finally
+the extruded buildings. The raised layers use depth testing so they never sink
+into the ground plane. Trees are decoration only: they are not part of any
+metric and are not a planting plan.
 """
 
 from __future__ import annotations
@@ -11,10 +15,12 @@ from __future__ import annotations
 import math
 
 import geopandas as gpd
+import numpy as np
 import pydeck as pdk
+import shapely
 from pyproj import Transformer
-from shapely.geometry import MultiPolygon, Polygon
-from shapely.ops import unary_union
+from shapely.geometry import MultiLineString, MultiPolygon, Polygon
+from shapely.ops import substring, unary_union
 
 from core.buildings import FLOOR_HEIGHT_M  # building elevation = floors * FLOOR_HEIGHT_M
 from core.climate import SEASON_TINTS
@@ -30,12 +36,17 @@ CAMERA_PRESETS: dict[str, dict[str, float]] = {
 # RGBA colours
 RESIDENTIAL_COLOR = [214, 124, 72, 255]  # warm amber / terracotta
 COMMERCIAL_COLOR = [88, 80, 214, 255]  # royal blue / purple
-PARK_COLOR = [16, 185, 129, 230]  # emerald green
-ROAD_COLOR = [48, 52, 58, 255]  # dark charcoal
+PARK_COLOR = [46, 184, 92, 235]  # vibrant emerald turf
+PARK_EDGE_COLOR = [6, 120, 85, 255]
+ROAD_COLOR = [75, 82, 92, 240]  # medium charcoal
+CENTERLINE_COLORS = {"arterial": [250, 204, 21, 255], "secondary": [255, 255, 255, 245]}  # yellow / white dashes
+CENTERLINE_WIDTH_M = {"arterial": 0.45, "secondary": 0.3}
 SITE_LINE_COLOR = [31, 78, 216, 255]
 SITE_FILL_COLOR = [31, 78, 216, 22]
-NOBUILD_FILL_COLOR = [37, 99, 235, 120]  # translucent blue (water)
-NOBUILD_LINE_COLOR = [220, 38, 38, 255]  # red outline
+NOBUILD_FILL_COLOR = [30, 144, 220, 190]  # translucent teal-blue (water)
+NOBUILD_LINE_COLOR = [220, 38, 38, 255]  # red hazard border
+TREE_TRUNK_COLOR = [110, 78, 52, 255]
+TREE_CANOPY_COLORS = ([34, 139, 74, 245], [52, 168, 83, 245], [27, 120, 66, 245])  # three greens
 GROUND_TINTS = {
     "residential": [244, 214, 178, 110],
     "commercial": [196, 188, 240, 110],
@@ -49,6 +60,34 @@ BUILDING_MATERIAL = {
     "specularColor": [70, 70, 80],
 }
 _FLAT = {"depthTest": False}
+_LITERAL = pdk.types.String  # pydeck would otherwise send plain strings as expressions ("@@=meters")
+
+# Heights above the ground plane, in metres
+PARK_ELEVATION_M = 0.5  # turf slab
+NOBUILD_ELEVATION_M = 0.2  # water surface
+NOBUILD_BORDER_ELEVATION_M = 0.25
+ROAD_ELEVATION_M = 0.15  # road surface
+CENTERLINE_ELEVATION_M = 0.25  # dashes sit just above the road surface
+TREE_CANOPY_TOP_M = 4.5  # top of every canopy
+TREE_CANOPY_BASE_M = 1.5
+TREE_TRUNK_TOP_M = 2.0
+TREE_CANOPY_RADIUS_M = 2.4
+TREE_TRUNK_RADIUS_M = 0.35
+
+# Illustrative tree scatter (deterministic, capped so large parks stay light)
+TREE_SPACING_M = 12.0
+TREE_EDGE_INSET_M = 2.5  # canopy centres stay this far inside the park edge
+TREE_JITTER_M = 3.0
+MAX_TREES = 1500
+TREE_SEED = 20240
+
+# Centre-line dashes
+DASH_LENGTH_M = 3.0
+DASH_PERIOD_M = 9.0
+MAX_DASHES = 12_000
+
+# Clean daylight basemap (light, no labels): strong contrast for green parks and dark roads
+BASEMAP_STYLE = pdk.map_styles.LIGHT_NO_LABELS
 
 
 def building_elevation(floors: float) -> float:
@@ -86,6 +125,103 @@ def _polygon_records(gdf: gpd.GeoDataFrame | None, make_props) -> list[dict]:
     return records
 
 
+def _outline_records(gdf: gpd.GeoDataFrame | None, z: float, tooltip: str) -> list[dict]:
+    """Closed [lon, lat, z] paths along every ring of every polygon part."""
+    records: list[dict] = []
+    if gdf is None:
+        return records
+    for geom in gdf.geometry:
+        for part in geom.geoms if isinstance(geom, MultiPolygon) else [geom]:
+            if isinstance(part, Polygon) and not part.is_empty:
+                for ring in _rings(part):
+                    records.append({"path": [[x, y, z] for x, y in ring], "tooltip": tooltip})
+    return records
+
+
+def _lines(geom):
+    return list(geom.geoms) if isinstance(geom, MultiLineString) else [geom]
+
+
+def _dash_records(roads_wgs: gpd.GeoDataFrame, utm) -> list[dict]:
+    """Short centre-line dashes (real segments, so no deck.gl extension is needed), yellow on arterials."""
+    roads_m = roads_wgs.to_crs(utm)
+    has_class = "road_class" in roads_m.columns
+    lines = []
+    for _, row in roads_m.iterrows():
+        cls = row["road_class"] if has_class else "secondary"
+        for line in _lines(row.geometry):
+            if line is not None and not line.is_empty and line.length > 1.0:
+                lines.append((cls, line))
+    total = sum(line.length for _, line in lines)
+    period = max(DASH_PERIOD_M, total / MAX_DASHES * 1.01) if total else DASH_PERIOD_M
+    dash = period * DASH_LENGTH_M / DASH_PERIOD_M
+    segments: list[tuple[str, list[tuple[float, float]]]] = []
+    for cls, line in lines:
+        d = (period - dash) / 2  # start with a gap so dashes do not pile up at junctions
+        while d + dash <= line.length:
+            seg = substring(line, d, d + dash)
+            segments.append((cls, list(seg.coords)))
+            d += period
+    if not segments:
+        return []
+    xs = np.array([x for _, pts in segments for x, _ in pts])
+    ys = np.array([y for _, pts in segments for _, y in pts])
+    lon, lat = Transformer.from_crs(utm, 4326, always_xy=True).transform(xs, ys)
+    records, i = [], 0
+    for cls, pts in segments:
+        n = len(pts)
+        path = [[round(float(lon[i + k]), 6), round(float(lat[i + k]), 6), CENTERLINE_ELEVATION_M] for k in range(n)]
+        i += n
+        records.append({
+            "path": path, "road_class": cls,
+            "width": CENTERLINE_WIDTH_M.get(cls, CENTERLINE_WIDTH_M["secondary"]),
+            "color": CENTERLINE_COLORS.get(cls, CENTERLINE_COLORS["secondary"]),
+        })
+    return records
+
+
+def tree_positions(parks_wgs: gpd.GeoDataFrame | None, utm) -> list[tuple[float, float, int]]:
+    """Deterministic tree scatter inside park parcels: ``(lon, lat, colour_index)``.
+
+    A jittered grid (about every 12 m, wider for very large parks so the total
+    stays under ``MAX_TREES``) restricted to the park interior, inset 2.5 m from
+    its edge so canopies never overhang a neighbouring parcel or road.
+    """
+    if parks_wgs is None or len(parks_wgs) == 0:
+        return []
+    polys: list[Polygon] = []
+    for geom in parks_wgs.to_crs(utm).geometry:
+        for part in geom.geoms if isinstance(geom, MultiPolygon) else [geom]:
+            if isinstance(part, Polygon) and not part.is_empty:
+                inner = part.buffer(-TREE_EDGE_INSET_M)
+                polys.extend(g for g in (inner.geoms if hasattr(inner, "geoms") else [inner])
+                             if isinstance(g, Polygon) and not g.is_empty)
+    if not polys:
+        return []
+    polys.sort(key=lambda g: (round(g.bounds[0], 3), round(g.bounds[1], 3), round(g.area, 3)))
+    spacing = max(TREE_SPACING_M, math.sqrt(sum(g.area for g in polys) / MAX_TREES))
+    jitter = min(TREE_JITTER_M, spacing * 0.25)
+    rng = np.random.default_rng(TREE_SEED)
+    chunks = []
+    for g in polys:
+        minx, miny, maxx, maxy = g.bounds
+        xs = np.arange(math.ceil(minx / spacing) * spacing, maxx, spacing)
+        ys = np.arange(math.ceil(miny / spacing) * spacing, maxy, spacing)
+        if len(xs) == 0 or len(ys) == 0:
+            continue
+        gx, gy = (a.ravel() for a in np.meshgrid(xs, ys))
+        gx = gx + rng.uniform(-jitter, jitter, len(gx))
+        gy = gy + rng.uniform(-jitter, jitter, len(gy))
+        keep = shapely.contains_xy(g, gx, gy)
+        chunks.append(np.column_stack([gx[keep], gy[keep]]))
+    pts = np.vstack(chunks) if chunks else np.empty((0, 2))
+    if len(pts) == 0:
+        return []
+    shades = rng.integers(0, len(TREE_CANOPY_COLORS), len(pts))
+    lon, lat = Transformer.from_crs(utm, 4326, always_xy=True).transform(pts[:, 0], pts[:, 1])
+    return [(round(float(a), 6), round(float(b), 6), int(c)) for a, b, c in zip(lon, lat, shades)]
+
+
 def _path_records(roads: gpd.GeoDataFrame | None) -> list[dict]:
     records: list[dict] = []
     if roads is None:
@@ -95,7 +231,7 @@ def _path_records(roads: gpd.GeoDataFrame | None) -> list[dict]:
         cls = row["road_class"] if has_class else "secondary"
         records.append(
             {
-                "path": [[round(x, 6), round(y, 6)] for x, y, *_ in row.geometry.coords],
+                "path": [[round(x, 6), round(y, 6), ROAD_ELEVATION_M] for x, y, *_ in row.geometry.coords],
                 "road_class": cls,
                 "width": ROAD_WIDTH_M.get(cls, ROAD_WIDTH_M["secondary"]),
                 "tooltip": f"{str(cls).capitalize()} road",
@@ -185,7 +321,8 @@ def create_3d_deck(
 ) -> pdk.Deck:
     """Build the interactive 3D deck (EPSG:4326 inputs; missing layers are skipped).
 
-    Buildings are extruded to ``floors * FLOOR_HEIGHT_M`` m and coloured by land use. The
+    Buildings are extruded to ``floors * FLOOR_HEIGHT_M`` m and coloured by land use; parks
+    are raised turf with illustrative tree canopies; roads carry centre-line dashes. The
     map supports mouse drag, rotate and zoom in every preset. ``season``
     (``"monsoon"``, ``"summer"``, ``"winter"``; ``"all"`` for none) lays a subtle
     translucent tint over the basemap: cool slate, warm daylight or pale cool light.
@@ -200,6 +337,8 @@ def create_3d_deck(
     buildings = _wgs84(buildings_gdf)
 
     layers: list[pdk.Layer] = []
+    utm = estimate_utm_crs(site)
+    parks_gdf = None
 
     if season in SEASON_TINTS:
         minx, miny, maxx, maxy = site.total_bounds
@@ -225,6 +364,7 @@ def create_3d_deck(
     )
 
     if parcels is not None:
+        parks_gdf = parcels[parcels["land_use"] == "park"]
         ground = parcels[parcels["land_use"].isin(GROUND_TINTS)]
         layers.append(
             _polygon_layer(
@@ -244,12 +384,14 @@ def create_3d_deck(
             _polygon_layer(
                 "parks",
                 _polygon_records(
-                    parcels[parcels["land_use"] == "park"],
-                    lambda r: {"tooltip": f"Park / open space, {float(r['area_m2']):,.0f} m²"},
+                    parks_gdf,
+                    lambda r: {
+                        "elevation": PARK_ELEVATION_M,
+                        "tooltip": f"Park / open space, {float(r['area_m2']):,.0f} m²",
+                    },
                 ),
-                filled=True, stroked=True, extruded=False, pickable=True,
-                get_fill_color=PARK_COLOR, get_line_color=[6, 120, 85, 255],
-                line_width_min_pixels=1, parameters=_FLAT,
+                filled=True, stroked=False, extruded=True, wireframe=False, pickable=True,
+                get_elevation="elevation", get_fill_color=PARK_COLOR, material=False,
             )
         )
 
@@ -257,10 +399,18 @@ def create_3d_deck(
         layers.append(
             _polygon_layer(
                 "no-build",
-                _polygon_records(nobuild, lambda r: {"tooltip": "No-build zone (protected)"}),
-                filled=True, stroked=True, extruded=False, pickable=True,
-                get_fill_color=NOBUILD_FILL_COLOR, get_line_color=NOBUILD_LINE_COLOR,
-                line_width_min_pixels=2, parameters=_FLAT,
+                _polygon_records(
+                    nobuild, lambda r: {"elevation": NOBUILD_ELEVATION_M, "tooltip": "No-build zone (protected)"}
+                ),
+                filled=True, stroked=False, extruded=True, wireframe=False, pickable=True,
+                get_elevation="elevation", get_fill_color=NOBUILD_FILL_COLOR, material=False,
+            )
+        )
+        layers.append(
+            pdk.Layer(
+                "PathLayer", data=_outline_records(nobuild, NOBUILD_BORDER_ELEVATION_M, "No-build zone (protected)"),
+                id="no-build-border", get_path="path", get_width=3, width_units=_LITERAL("pixels"), width_min_pixels=2,
+                get_color=NOBUILD_LINE_COLOR, cap_rounded=True, joint_rounded=True, pickable=False,
             )
         )
 
@@ -268,9 +418,38 @@ def create_3d_deck(
         layers.append(
             pdk.Layer(
                 "PathLayer", data=_path_records(roads), id="roads", get_path="path",
-                get_width="width", width_units="meters", width_min_pixels=2,
+                get_width="width", width_units=_LITERAL("meters"), width_min_pixels=2,
                 get_color=ROAD_COLOR, cap_rounded=True, joint_rounded=True,
-                pickable=True, parameters=_FLAT,
+                pickable=True,
+            )
+        )
+        dashes = _dash_records(roads, utm)
+        if dashes:
+            layers.append(
+                pdk.Layer(
+                    "PathLayer", data=dashes, id="road-centerlines", get_path="path", get_width="width",
+                    width_units=_LITERAL("meters"), width_min_pixels=1, get_color="color", pickable=False,
+                )
+            )
+
+    trees = tree_positions(parks_gdf, utm) if parks_gdf is not None else []
+    if trees:
+        layers.append(
+            pdk.Layer(
+                "ColumnLayer", data=[{"position": [lo, la, PARK_ELEVATION_M], "height": TREE_TRUNK_TOP_M - PARK_ELEVATION_M}
+                                     for lo, la, _ in trees],
+                id="tree-trunks", get_position="position", get_elevation="height", get_fill_color=TREE_TRUNK_COLOR,
+                radius=TREE_TRUNK_RADIUS_M, disk_resolution=6, extruded=True, pickable=False, material=False,
+            )
+        )
+        layers.append(
+            pdk.Layer(
+                "ColumnLayer",
+                data=[{"position": [lo, la, TREE_CANOPY_BASE_M], "height": TREE_CANOPY_TOP_M - TREE_CANOPY_BASE_M,
+                       "top_m": TREE_CANOPY_TOP_M, "color": TREE_CANOPY_COLORS[c]} for lo, la, c in trees],
+                id="tree-canopies", get_position="position", get_elevation="height", get_fill_color="color",
+                radius=TREE_CANOPY_RADIUS_M, disk_resolution=6, extruded=True, pickable=False,
+                material={"ambient": 0.6, "diffuse": 0.6, "shininess": 8, "specularColor": [20, 40, 20]},
             )
         )
 
@@ -300,6 +479,7 @@ def create_3d_deck(
     return pdk.Deck(
         layers=layers,
         initial_view_state=view_state,
-        map_style="light",
+        map_style=BASEMAP_STYLE,
+        map_provider="carto",
         tooltip={"text": "{tooltip}"},
     )

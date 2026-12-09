@@ -88,8 +88,12 @@ Top to bottom:
    - *2D Map*: site boundary (blue), no-build zones (red), parcels (orange residential, purple
      commercial, green park), buildings (grey), roads (dark arterials, grey secondary streets), with a legend.
    - *3D City & Street View*: buildings extruded to floors x 3.2 m, terracotta for residential and
-     blue-purple for commercial, over flat green parks, charcoal roads, the site outline and translucent
-     blue no-build zones. Pick a camera with the buttons: **Bird's-Eye** (straight down),
+     blue-purple for commercial, over emerald park turf (0.5 m) dotted with low-poly tree canopies (4.5 m),
+     charcoal roads (0.15 m) with yellow (arterial) and white (secondary) centre-line dashes, the site
+     outline and translucent teal no-build water (0.2 m) with a red hazard border, on a light daylight
+     basemap. The trees are decoration only: they are scattered on a jittered grid inside park parcels,
+     are not counted in any metric (the summer street-tree figure is a separate formula) and are not a
+     planting plan. Pick a camera with the buttons: **Bird's-Eye** (straight down),
      **45° City Model** (tilted overview) or **Street-Level View** (low eye-level view down the main
      avenue). In every view, drag to pan, right-drag or Ctrl + drag to rotate and tilt, scroll to zoom,
      and hover for details.
@@ -332,13 +336,16 @@ Winter:
 | Season tints (RGBA) | slate, warm daylight, pale cool | `climate.SEASON_TINTS` |
 | 3D camera presets | birdseye (pitch 0, zoom 14.5), oblique (pitch 55, bearing 30, zoom 15.2), street level (pitch 80, bearing 45, zoom 17.5) | `view3d.CAMERA_PRESETS` |
 | 3D road widths / colours | 12 m arterial, 8 m secondary; colour constants | `view3d.py` |
+| 3D heights | park turf 0.5 m, water 0.2 m, roads 0.15 m, dashes 0.25 m, tree canopy top 4.5 m | `view3d.py` (`*_ELEVATION_M`, `TREE_*`) |
+| 3D tree scatter / dashes | about every 12 m, at most 1,500 trees; 3 m dashes every 9 m, at most 12,000 | `view3d.py` (`TREE_SPACING_M`, `MAX_TREES`, `DASH_*`, `MAX_DASHES`) |
+| 3D basemap | Carto light, no labels | `view3d.BASEMAP_STYLE` |
 
 Raising a half-width above 6 m also requires raising `roads.CLEARANCE_M`, otherwise rights-of-way can
 reach no-build zones (the violation metric will show it).
 
 ## Testing
 
-`python -m pytest` runs 244 tests (about 2 to 3 minutes; the parser tests alone take a fraction of a second):
+`python -m pytest` runs 256 tests (about 2 to 3 minutes; the parser tests alone take a fraction of a second):
 
 | File | Covers |
 |---|---|
@@ -348,7 +355,7 @@ reach no-build zones (the violation metric will show it).
 | `test_metrics.py` | A hand-calculated 200 m x 200 m site: exact areas, shares, 0.00 m² violation, node degrees (asserted to 2 decimals) |
 | `test_scenarios.py` | Three distinct reproducible scenarios, identical metric keys, JSON/CSV/GeoJSON export and round trip, trade-off scoring |
 | `test_edge_cases.py` | Narrow L-shaped site, 300 m x 300 m site, constraint-heavy site (45% no-build), MultiPolygon site, site with a hole, extreme spacings, fully blocked site, malformed GeoJSON |
-| `test_view3d.py` | 3D deck layers and draw order, extrusion heights (floors x 3.2), land-use colours, camera presets, street-level alignment, missing layers, other CRS, season tint layer |
+| `test_view3d.py` | 3D deck layers and draw order, extrusion heights (floors x 3.2), land-use colours, camera presets, street-level alignment, missing layers, other CRS, season tint layer, turf/water/road heights and colours, dashes lying on the roads, trees inside parks only (hand-checked clearances), deterministic and capped scatter, literal unit strings, light basemap |
 | `test_climate.py` | Hand-verified seasonal maths on the 200 m x 200 m site: monsoon imperviousness (7.01%) and water-buffer safety (50%), runoff warning above 65%, summer green coverage, winter aspect ratio and low-sunlight warnings, degenerate inputs |
 | `test_prompt_parser.py` | Population formats (k, lakh, commas), share phrasings and re-balancing to exactly 100% (hand-checked 41/12/30/17 and 60/15/11/14), over-100% scaling, angle, spacing, pattern, floors, season, fallbacks to defaults, no mutation of inputs, AI path with a fake transport (rules win, failures fall back, key never leaked, http refused) |
 | `test_app_smoke.py` | Headless Streamlit runs of both modes, download buttons, friendly errors for bad site files, 2D/3D toggle and camera buttons, season selector, tints and seasonal alerts, prompt box, Apply button and example chips updating the sidebar |
@@ -374,7 +381,10 @@ clearance is now 7 m and a sweep of both patterns, spacings 40 to 300 m and angl
   With defaults the sample site gives roughly 42,000 people on about 94 net ha, which is dense.
 - **Scenarios.** B and C are fixed variations, not an optimiser. Park boost is in slider points, so
   with the default sliders (80% of the scale) it is a larger share of the normalised parcel area.
-- **3D view.** Heights are `floors x 3.2 m` on flat ground (no terrain). "Street level" is a low
+- **3D view.** Heights are `floors x 3.2 m` on flat ground (no terrain). Raised turf, water, road and dash
+  layers use fixed heights of a fraction of a metre so they never sink into the ground; they are visual only. The
+  basemap has no labels, so use the 2D map for place names; building shadows are not rendered, only
+  shaded faces. "Street level" is a low
   camera angle you can drag around in, not a walkable first-person view. Basemap tiles are fetched
   from the internet at view time. The street-level preset keeps pitch 80 and zoom 17.5 but turns its
   bearing to look down the avenue nearest the site centre (45 degrees only when no roads exist).
