@@ -66,6 +66,14 @@ Every scenario has the same `metrics` keys: `landuse_{residential|commercial|par
 `population_{estimated,target,delta,delta_pct}`, `households`, `residential_floor_area_m2`,
 `net_developable_area_m2`, `max_feasible_population` and `warning_count`.
 
+Seasonal indices (conceptual planning heuristics) add, for each of `monsoon`, `summer` and `winter`, a
+`{season}_{metric}` key plus `{season}_warning_count`, and a total `seasonal_warning_count`:
+`monsoon_{impervious_ratio_pct,impervious_area_m2,water_buffer_safety_pct,built_parcels_in_buffer,flood_resilience_score}`,
+`summer_{green_cooling_coverage_pct,park_area_m2,street_tree_area_m2,heat_island_index,thermal_comfort_score}`,
+`winter_{avg_building_height_m,road_spacing_m,aspect_ratio,open_space_exposure_score}`.
+The export also carries `"seasonal": {"warnings": {season: [...]}, "assumptions": {...}}`; files saved before
+this block existed still import (the block is optional).
+
 `layout` features carry `properties.layer` (`roads`, `parcels` or `buildings`) and `properties.type`:
 
 | `type` | Geometry | Meaning |

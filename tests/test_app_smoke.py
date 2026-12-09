@@ -105,3 +105,63 @@ def test_3d_view_for_a_selected_comparison_scenario():
     next(r for r in at.radio if r.label == "Map view").set_value("3D City & Street View").run()
     assert not at.exception and not at.error
     assert deck_state(at)[2][-1] == "buildings"
+
+
+SEASON_LABELS = ["All Seasons Overview", "Monsoon (Heavy Rain)", "Summer (Peak Heat)", "Winter (Solar & Wind)"]
+
+
+def season_box(at):
+    return next(s for s in at.sidebar.selectbox if s.label == "Weather / Season Condition")
+
+
+def season_sections(at):
+    return [h.value for h in at.subheader if any(k in h.value for k in ("Monsoon:", "Summer:", "Winter:"))]
+
+
+def test_season_selector_controls_the_seasonal_panel_in_single_mode():
+    at = run_app()
+    assert season_box(at).options == SEASON_LABELS
+    assert len(season_sections(at)) == 3  # overview shows all three
+    for label, word in (("Monsoon (Heavy Rain)", "Monsoon"), ("Summer (Peak Heat)", "Summer"), ("Winter (Solar & Wind)", "Winter")):
+        season_box(at).set_value(label).run()
+        assert not at.exception and not at.error
+        sections = season_sections(at)
+        assert len(sections) == 1 and word in sections[0]
+    metric_labels = labels(at.metric)
+    assert "Open-space exposure score" in metric_labels
+    assert any("Wind is not modelled" in c.value for c in at.caption)
+    assert any("conceptual planning heuristics" in c.value for c in at.caption)
+
+
+def test_season_tints_the_3d_basemap_and_changes_with_selection():
+    import json
+
+    at = run_app()
+    next(r for r in at.radio if r.label == "Map view").set_value("3D City & Street View").run()
+    spec = json.loads(at.get("deck_gl_json_chart")[0].proto.json)
+    assert "season-tint" not in [layer["id"] for layer in spec["layers"]]  # overview: no tint
+    tints = {}
+    for label in SEASON_LABELS[1:]:
+        season_box(at).set_value(label).run()
+        assert not at.exception
+        spec = json.loads(at.get("deck_gl_json_chart")[0].proto.json)
+        assert spec["layers"][0]["id"] == "season-tint"
+        tints[label] = tuple(spec["layers"][0]["getFillColor"])
+    assert len(set(tints.values())) == 3  # a different tint per season
+    assert any("lightly tinted" in c.value for c in at.caption)
+
+
+def test_season_selector_in_comparison_matrix_and_alerts():
+    at = run_app()
+    at.sidebar.radio[0].set_value("Scenario comparison").run()
+    season_box(at).set_value("Monsoon (Heavy Rain)").run()
+    assert not at.exception and not at.error
+    index = list(at.dataframe[0].value.index)
+    assert "Flood resilience score (0-100, conceptual)" in index
+    assert "Thermal comfort score (0-100, conceptual)" not in index
+    assert any("Scenario A, Monsoon (Heavy Rain)" in w.value for w in at.warning)
+    season_box(at).set_value("Winter (Solar & Wind)").run()
+    index = list(at.dataframe[0].value.index)
+    assert "Open-space exposure score (0-100, conceptual)" in index
+    assert "Flood resilience score (0-100, conceptual)" not in index
+    assert any("No seasonal warnings" in s.value for s in at.success)

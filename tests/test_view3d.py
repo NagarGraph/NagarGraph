@@ -176,3 +176,29 @@ def test_invalid_arguments(world):
         create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings, "helicopter")
     with pytest.raises(ValueError, match="empty"):
         create_3d_deck(gpd.GeoDataFrame(geometry=[], crs=4326), None, None, None, None)
+
+
+@pytest.mark.parametrize("season", ["monsoon", "summer", "winter"])
+def test_season_tint_layer_is_first_and_translucent(world, season):
+    from core.climate import SEASON_TINTS
+
+    site, nobuild, s = world
+    deck = create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings, season=season)
+    ids = [layer.id for layer in deck.layers]
+    assert ids[0] == "season-tint" and ids[-1] == "buildings"
+    tint = deck.layers[0]
+    assert tint.get_fill_color == SEASON_TINTS[season]
+    assert tint.get_fill_color[3] < 80  # subtle
+    assert not tint.pickable
+    ring = tint.data[0]["polygon"][0]
+    minx, miny, maxx, maxy = site.total_bounds
+    assert ring[0][0] < minx and ring[2][0] > maxx and ring[0][1] < miny and ring[2][1] > maxy  # covers the site
+    json.loads(deck.to_json())
+
+
+def test_no_tint_for_all_seasons_and_unknown_season_rejected(world):
+    site, nobuild, s = world
+    deck = create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings, season="all")
+    assert "season-tint" not in [layer.id for layer in deck.layers]
+    with pytest.raises(ValueError, match="Unknown season"):
+        create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings, season="autumn")

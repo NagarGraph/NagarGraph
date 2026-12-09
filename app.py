@@ -17,6 +17,18 @@ from core.buildings import (
     estimate_capacity,
     generate_buildings,
 )
+from core.climate import (
+    ASPECT_WARN,
+    CLIMATE_DISCLAIMER,
+    GREEN_WARN,
+    IMPERVIOUS_WARN,
+    SEASON_LABELS,
+    SEASON_TINTS,
+    SEASONS,
+    TREE_STRIP_WIDTH_M,
+    WATER_BUFFER_M,
+    evaluate_all_seasons,
+)
 from core.metrics import evaluate_scenario
 from core.parcels import generate_parcels
 from core.roads import PATTERNS, generate_road_network
@@ -61,7 +73,7 @@ LEGEND = [
 ]
 
 
-def build_map(site_geom, no_build_geoms, roads, parcels, buildings, legend=True):
+def build_map(site_geom, no_build_geoms, roads, parcels, buildings, legend=True, season="all"):
     """Folium map with consistent land-use styling, framed on the site (or the layers)."""
     if site_geom is not None:
         minx, miny, maxx, maxy = site_geom.bounds
@@ -71,6 +83,12 @@ def build_map(site_geom, no_build_geoms, roads, parcels, buildings, legend=True)
     if not all(math.isfinite(v) for v in (minx, miny, maxx, maxy)):
         return folium.Map(location=[20.0, 78.0], zoom_start=4)  # nothing to frame
     fmap = folium.Map(location=[(miny + maxy) / 2, (minx + maxx) / 2], zoom_start=15)
+    tint = SEASON_TINTS.get(season)
+    if tint:  # subtle seasonal tint over the basemap, below every other layer
+        folium.Rectangle(
+            bounds=[[miny - 0.5, minx - 0.5], [maxy + 0.5, maxx + 0.5]],
+            fill=True, fill_color=_hex(tint), fill_opacity=tint[3] / 255, stroke=False, interactive=False,
+        ).add_to(fmap)
     if site_geom is not None:
         folium.GeoJson(
             mapping(site_geom),
@@ -172,6 +190,11 @@ target_population = st.sidebar.number_input(
     "Target population", min_value=1000, max_value=1_000_000, value=40_000, step=1000
 )
 
+st.sidebar.header("Weather / Season")
+season_label = st.sidebar.selectbox("Weather / Season Condition", list(SEASON_LABELS.values()))
+season = next(key for key, label in SEASON_LABELS.items() if label == season_label)
+st.sidebar.caption("Seasonal indices are conceptual heuristics. Wind is not modelled.")
+
 st.sidebar.header("Building assumptions")
 setback = st.sidebar.slider("Setback (m)", 0.0, 12.0, 5.0, step=0.5)
 res_floors = st.sidebar.slider("Residential floors", 1, 12, 4)
@@ -225,10 +248,10 @@ def show_input_error(message: str) -> None:
         st.code(EXAMPLE_GEOJSON, language="json")
 
 
-def comparison_display(suite):
+def comparison_display(suite, season="all"):
     """Comparison table for the screen: section headings as their own rows."""
     index, data, last = [], [], None
-    for section, label, values in comparison_rows(suite):
+    for section, label, values in comparison_rows(suite, season):
         if section != last:
             index.append(section.upper())
             data.append([""] * len(suite))
@@ -254,13 +277,15 @@ def _hex(rgba):
     return "#{:02x}{:02x}{:02x}".format(*rgba[:3])
 
 
-def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, buildings, height=600, suffix=""):
+def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, buildings, height=600, suffix="", season="all"):
     """2D / 3D toggle above the map, plus camera presets for the 3D view."""
     cam_key = f"{prefix}_camera"
     st.session_state.setdefault(cam_key, "oblique")
     view = st.radio("Map view", ["2D Map", "3D City & Street View"], horizontal=True, key=f"{prefix}_view_mode")
     if view == "2D Map":
-        fmap = build_map(analysis.site, analysis.no_build, roads, parcels, buildings)
+        fmap = build_map(analysis.site, analysis.no_build, roads, parcels, buildings, season=season)
+        if season != "all":
+            st.caption(f"Season view: {SEASON_LABELS[season]}. The basemap is lightly tinted to match.")
         st_folium(fmap, height=height, use_container_width=True, returned_objects=[], key=f"{prefix}_map_2d{suffix}")
         return
 
@@ -278,7 +303,7 @@ def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, bui
         )
     preset = st.session_state[cam_key]
     try:
-        deck = create_3d_deck(site_gdf, nobuild_gdf, roads, parcels, buildings, camera_preset=preset)
+        deck = create_3d_deck(site_gdf, nobuild_gdf, roads, parcels, buildings, camera_preset=preset, season=season)
     except Exception as exc:  # shown as guidance, not a stack trace
         st.error(f"The 3D view could not be built ({type(exc).__name__}: {exc}). The 2D map is still available.")
         return
@@ -299,10 +324,58 @@ def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, bui
         ),
         unsafe_allow_html=True,
     )
+    if season != "all":
+        st.caption(f"Season view: {SEASON_LABELS[season]}. The basemap is lightly tinted to match.")
     st.caption(
         f"{CAMERA_HELP[preset]} Drag to pan, right-drag (or Ctrl + drag) to rotate and tilt, scroll to zoom. "
         f"Building height = floors × {FLOOR_HEIGHT_M:g} m. Hover for details. Basemap tiles need an internet connection."
     )
+
+
+SEASON_ICONS = {"monsoon": "🌧️", "summer": "☀️", "winter": "❄️"}
+
+
+def render_seasonal_panel(results, season):
+    """Seasonal resilience metrics and weather-specific warnings for the selected season(s)."""
+    st.header("Seasonal Resilience (conceptual)")
+    st.caption(CLIMATE_DISCLAIMER)
+    for name in SEASONS if season == "all" else (season,):
+        r = results[name]
+        m = r.metrics
+        st.subheader(f"{SEASON_ICONS[name]} {r.title}")
+        if name == "monsoon":
+            c = st.columns(4)
+            c[0].metric("Impervious surface ratio", f"{m['impervious_ratio_pct']:.2f}%",
+                        help="(road right-of-way + building footprints) / net site area. Warning above 65%.")
+            c[1].metric("Water-buffer safety", f"{m['water_buffer_safety_pct']:.2f}%",
+                        help="% of parcels that are not built within 20 m of a no-build water zone.")
+            c[2].metric("Built parcels within 20 m of water", f"{m['built_parcels_in_buffer']:.0f}")
+            c[3].metric("Flood resilience score", f"{m['flood_resilience_score']:.1f} / 100")
+        elif name == "summer":
+            c = st.columns(4)
+            c[0].metric("Green cooling coverage", f"{m['green_cooling_coverage_pct']:.2f}%",
+                        help="(park area + street-tree corridor proxy) / net site area. Warning below 18%.")
+            c[1].metric("Street-tree corridor proxy", f"{m['street_tree_area_m2'] / 10_000:.2f} ha",
+                        help="Road length x 3 m of tree strip.")
+            c[2].metric("Built-up heat island index", f"{m['heat_island_index']:.1f} / 100", help="Lower is cooler.")
+            c[3].metric("Thermal comfort score", f"{m['thermal_comfort_score']:.1f} / 100")
+        else:
+            c = st.columns(4)
+            c[0].metric("Average building height", f"{m['avg_building_height_m']:.1f} m")
+            c[1].metric("Road spacing", f"{m['road_spacing_m']:.0f} m")
+            c[2].metric("Aspect ratio (height / spacing)", f"{m['aspect_ratio']:.3f}",
+                        help="Low-sunlight warning above 0.5.")
+            c[3].metric("Open-space exposure score", f"{m['open_space_exposure_score']:.1f} / 100")
+        for w in r.warnings:
+            st.warning(w, icon=SEASON_ICONS[name])
+        if not r.warnings:
+            st.success(f"No {name} warnings for this scenario.")
+        for note in r.notes:
+            st.caption(note)
+        if name == "winter":
+            st.caption("Wind is not modelled: this index covers solar access only.")
+    with st.expander("Seasonal assumptions (conceptual heuristics)"):
+        st.json(next(iter(results.values())).assumptions_dict)
 
 
 def render_assumptions_panel():
@@ -347,6 +420,21 @@ def render_assumptions_panel():
 - **Infeasible target**: the upper bound is net developable area × coverage × residential floors ×
   efficiency ÷ net area per household × household size. A target above it triggers an "infeasible" alert.
 
+#### Seasonal indices (conceptual planning heuristics)
+- **Monsoon.** Impervious surface ratio = (road right-of-way area + building footprint area) ÷ net site area;
+  a runoff warning appears above **{IMPERVIOUS_WARN:.0%}**. Water-buffer safety = share of parcels that are not
+  built (residential or commercial) within **{WATER_BUFFER_M:g} m** of a no-build zone (all no-build zones are
+  treated as water). Flood resilience score = 100 × (0.6 × (1 − impervious ratio) + 0.4 × buffer safety).
+- **Summer.** Green cooling coverage = (park parcel area + road length × **{TREE_STRIP_WIDTH_M:g} m** street-tree strip)
+  ÷ net site area; a heat warning appears below **{GREEN_WARN:.0%}**. Heat island index = 100 × clamp(impervious
+  ratio − 0.5 × green coverage, 0, 1). Thermal comfort score = 100 × (0.6 × min(1, green coverage ÷ 0.30) +
+  0.4 × (1 − heat island index ÷ 100)).
+- **Winter.** Aspect ratio = average building height ÷ road spacing; exposure score = 100 × max(0, 1 − aspect ratio);
+  a low-sunlight warning appears above **{ASPECT_WARN:g}**. Wind, sun angle and shading by individual buildings
+  are **not** modelled.
+- These are simple formulas, not hydrological, thermal or solar simulations, and are not suitable for drainage
+  design or comfort certification.
+
 #### Limitations
 - Greenfield sites only: no existing roads, buildings, terrain, slope, flooding or soil.
 - Roads are generated as one of two regular grids with two classes (arterial, secondary). There is no
@@ -356,6 +444,7 @@ def render_assumptions_panel():
 - Buildings are single rectangles per parcel. There is no FAR, zoning, parking or fire-code check.
   The 3D view extrudes them to floors × 3.2 m on flat ground; street level is a camera angle, not a
   walkable model.
+- Seasonal indices ignore terrain, rainfall data, soil, climate files and wind; they only compare layouts against each other.
 - Capacity numbers depend entirely on the assumptions above and are **conceptual and non-regulatory**.
   They must not be used for approvals, design or investment decisions.
 - Land use is allocated greedily to the nearest achievable area, so actual shares differ slightly from targets.
@@ -415,25 +504,38 @@ def render_comparison(analysis, site_gdf, nobuild_gdf):
         for col, s in zip(st.columns(len(suite)), suite):
             with col:
                 st.markdown(f"**{s.scenario_id}: {s.name}**")
-                fmap = build_map(analysis.site, analysis.no_build, s.roads, s.parcels, s.buildings, legend=False)
+                fmap = build_map(analysis.site, analysis.no_build, s.roads, s.parcels, s.buildings, legend=False, season=season)
                 st_folium(fmap, height=420, use_container_width=True, returned_objects=[], key=f"cmp_map_{s.scenario_id}")
         st.caption("Select a single scenario above to explore it in 3D.")
     else:
         s = next(x for x in suite if view.startswith(x.scenario_id + ":"))
         render_map_view(
-            "cmp", site_gdf, nobuild_gdf, analysis, s.roads, s.parcels, s.buildings, suffix=f"_{s.scenario_id}"
+            "cmp", site_gdf, nobuild_gdf, analysis, s.roads, s.parcels, s.buildings,
+            suffix=f"_{s.scenario_id}", season=season,
         )
 
     # -- metrics table
     st.subheader("All metrics side by side")
-    st.dataframe(comparison_display(suite), width="stretch")
+    st.dataframe(comparison_display(suite, season), width="stretch")
     st.download_button(
         "Download comparison table (.csv)",
-        data=comparison_csv(suite),
+        data=comparison_csv(suite, season),
         file_name="nagargraph_comparison.csv",
         mime="text/csv",
         key="dl_csv",
     )
+
+    # -- seasonal alerts
+    st.subheader(f"Seasonal alerts: {SEASON_LABELS[season]}")
+    st.caption(CLIMATE_DISCLAIMER)
+    shown_alerts = 0
+    for s in suite:
+        for name in SEASONS if season == "all" else (season,):
+            for w in s.seasonal_warnings.get(name, []):
+                st.warning(f"**Scenario {s.scenario_id}, {SEASON_LABELS[name]}:** {w}", icon=SEASON_ICONS[name])
+                shown_alerts += 1
+    if not shown_alerts:
+        st.success("No seasonal warnings for any scenario.")
 
     # -- trade-off explorer
     st.subheader("Trade-Off Explorer")
@@ -555,7 +657,7 @@ if mode == "Scenario comparison":
     render_comparison(analysis, site_gdf, nobuild_gdf)
     st.stop()
 
-parcels = buildings = capacity = metrics = None
+parcels = buildings = capacity = metrics = seasonal = None
 try:
     with st.spinner("Generating road network..."):
         roads, road_warning = generate_road_network(
@@ -570,6 +672,9 @@ try:
                 site_gdf, nobuild_gdf, roads, parcels, buildings,
                 {"residential": residential, "commercial": commercial, "park": green},
                 int(target_population), capacity, assumptions,
+            )
+            seasonal = evaluate_all_seasons(
+                site_gdf, nobuild_gdf, roads, parcels, buildings, road_spacing_m=road_spacing
             )
 except Exception as exc:  # shown as guidance, not a stack trace
     st.error(
@@ -603,7 +708,10 @@ st.caption(
     f"Roads: {road_pattern}, {road_spacing} m spacing at {road_angle}°."
 )
 
-render_map_view("single", site_gdf, nobuild_gdf, analysis, roads, parcels, buildings)
+render_map_view("single", site_gdf, nobuild_gdf, analysis, roads, parcels, buildings, season=season)
+
+if seasonal is not None:
+    render_seasonal_panel(seasonal, season)
 
 if metrics is not None:
     st.header("Scenario Evaluation Metrics")

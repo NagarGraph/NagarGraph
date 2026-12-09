@@ -18,6 +18,7 @@ CONCEPTUAL_DISCLAIMER = (
     "figures and must not be used for approvals or design."
 )
 BUILDABLE_USES = ("residential", "commercial")
+FLOOR_HEIGHT_M = 3.2  # storey height used for 3D extrusion and height-based heuristics
 
 
 @dataclass(frozen=True)

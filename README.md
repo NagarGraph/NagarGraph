@@ -56,6 +56,9 @@ Developed and tested on Python 3.14.0 with the package versions listed in
 8. **Shows it in 3D**: a "2D Map" / "3D City & Street View" toggle with three camera presets
    (Bird's-Eye, 45° City Model, Street-Level View). Buildings are extruded to `floors x 3.2 m` and
    coloured by land use; drag, rotate and zoom with the mouse.
+9. **Seasonal scenarios**: a *Weather / Season Condition* selector (All Seasons Overview, Monsoon, Summer,
+   Winter) adds conceptual resilience indices (flood resilience, thermal comfort, open-space exposure),
+   weather-specific warnings, a subtly tinted basemap, and matching rows in the comparison table.
 
 ## Input contract (site GeoJSON)
 
@@ -98,6 +101,7 @@ Full field-by-field format: [docs/SCOPE_AND_CONTRACT.md](docs/SCOPE_AND_CONTRACT
 | Constraint violation | m² of road rights-of-way, parcels and buildings overlapping no-build zones; expected 0 |
 | Road connectivity | NetworkX graph of segment end points: connected components (ideal 1), intersection nodes (degree 3+), average degree, dead-end ratio (degree-1 nodes / all nodes) |
 | Population capacity | residential floor area x 0.8 efficiency / 75 m² per household x household size (4.0), against your target |
+| Seasonal indices | Conceptual heuristics: impervious ratio, water-buffer safety, flood resilience (monsoon); green cooling coverage, heat island index, thermal comfort (summer); building-height-to-spacing aspect ratio, exposure score (winter) |
 
 Exact formulas, constants and limitations: [docs/USER_AND_TECH_HANDOVER.md](docs/USER_AND_TECH_HANDOVER.md).
 The same text is available inside the app under **Assumptions, Formulas & Limitations**.
@@ -111,6 +115,7 @@ core/roads.py               Road network patterns and clipping
 core/parcels.py             Blocks, parcel subdivision, land-use allocation
 core/buildings.py           Footprints and conceptual population capacity
 core/view3d.py              Interactive 3D / street-level view (pydeck)
+core/climate.py             Seasonal indices: monsoon, summer, winter (conceptual heuristics)
 core/metrics.py             Evaluation metrics and warnings
 core/scenarios.py           Scenario suite, JSON/CSV/GeoJSON export, trade-off scoring
 core/schemas.py             PlanningTargets / ScenarioResult dataclasses

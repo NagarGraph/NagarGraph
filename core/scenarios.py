@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 import geopandas as gpd
 
+from core.climate import SEASON_LABELS, SEASONS, evaluate_all_seasons, flatten_seasonal
 from core.buildings import (
     CONCEPTUAL_DISCLAIMER,
     BuildingAssumptions,
@@ -56,6 +57,8 @@ class Scenario:
     assumptions: dict
     disclaimer: str = CONCEPTUAL_DISCLAIMER
     road_warning: str = ""
+    seasonal_warnings: dict = field(default_factory=dict)  # season -> [warning, ...]
+    seasonal_assumptions: dict = field(default_factory=dict)  # conceptual-heuristic constants
 
 
 # ---- Metric flattening -----------------------------------------------------
@@ -166,6 +169,11 @@ def run_scenario(
         {"residential": inputs["residential_pct"], "commercial": inputs["commercial_pct"], "park": inputs["park_pct"]},
         inputs["target_population"], capacity, assumptions,
     )
+    seasonal = evaluate_all_seasons(
+        site_gdf, nobuild_gdf, roads, parcels, buildings, road_spacing_m=inputs["spacing_m"]
+    )
+    flat = flatten_metrics(metrics, capacity.households, capacity.residential_floor_area_m2)
+    flat.update(flatten_seasonal(seasonal))
     return Scenario(
         scenario_id=scenario_id,
         name=name,
@@ -173,11 +181,13 @@ def run_scenario(
         roads=roads,
         parcels=parcels,
         buildings=buildings,
-        metrics=flatten_metrics(metrics, capacity.households, capacity.residential_floor_area_m2),
+        metrics=flat,
         warnings=list(metrics.warnings),
         assumptions=capacity.assumptions_dict,
         disclaimer=capacity.disclaimer,
         road_warning=road_warning,
+        seasonal_warnings={k: list(v.warnings) for k, v in seasonal.items()},
+        seasonal_assumptions=seasonal["monsoon"].assumptions_dict,
     )
 
 
@@ -224,6 +234,7 @@ def scenario_to_dict(s: Scenario) -> dict:
         "metrics": s.metrics,
         "warnings": s.warnings,
         "road_warning": s.road_warning,
+        "seasonal": {"warnings": s.seasonal_warnings, "assumptions": s.seasonal_assumptions},
         "layout": {"type": "FeatureCollection", "features": features},
     }
 
@@ -260,6 +271,8 @@ def scenario_from_dict(d: dict) -> Scenario:
             assumptions=d["assumptions"],
             disclaimer=d.get("disclaimer", CONCEPTUAL_DISCLAIMER),
             road_warning=d.get("road_warning", ""),
+            seasonal_warnings=dict(d.get("seasonal", {}).get("warnings", {})),
+            seasonal_assumptions=dict(d.get("seasonal", {}).get("assumptions", {})),
         )
     except (KeyError, TypeError) as exc:
         raise ValueError(f"Malformed scenario file: {exc}") from exc
@@ -320,8 +333,37 @@ def tradeoff_scores(scenarios: list[Scenario], weights: dict[str, float]) -> lis
 _USES = ("residential", "commercial", "park")
 
 
-def comparison_rows(suite: list[Scenario]) -> list[tuple[str, str, list[str]]]:
-    """Rows of (section, metric, one display string per scenario) for the comparison table."""
+SEASON_ROWS = {
+    "monsoon": [
+        ("Impervious surface ratio (%)", "impervious_ratio_pct", "{:.2f}"),
+        ("Water-buffer safety (% of parcels)", "water_buffer_safety_pct", "{:.2f}"),
+        ("Built parcels within 20 m of water", "built_parcels_in_buffer", "{:.0f}"),
+        ("Flood resilience score (0-100, conceptual)", "flood_resilience_score", "{:.1f}"),
+        ("Monsoon warnings raised", "warning_count", "{:.0f}"),
+    ],
+    "summer": [
+        ("Green cooling coverage (%)", "green_cooling_coverage_pct", "{:.2f}"),
+        ("Built-up heat island index (0-100)", "heat_island_index", "{:.1f}"),
+        ("Thermal comfort score (0-100, conceptual)", "thermal_comfort_score", "{:.1f}"),
+        ("Summer warnings raised", "warning_count", "{:.0f}"),
+    ],
+    "winter": [
+        ("Average building height (m)", "avg_building_height_m", "{:.1f}"),
+        ("Road spacing used for aspect ratio (m)", "road_spacing_m", "{:.1f}"),
+        ("Aspect ratio (height / spacing)", "aspect_ratio", "{:.3f}"),
+        ("Open-space exposure score (0-100, conceptual)", "open_space_exposure_score", "{:.1f}"),
+        ("Winter warnings raised", "warning_count", "{:.0f}"),
+    ],
+}
+
+
+def comparison_rows(suite: list[Scenario], season: str = "all") -> list[tuple[str, str, list[str]]]:
+    """Rows of (section, metric, one display string per scenario) for the comparison table.
+
+    ``season`` is ``"all"`` (every season), or one of ``monsoon``, ``summer``, ``winter``.
+    """
+    if season != "all" and season not in SEASONS:
+        raise ValueError(f"Unknown season {season!r}; choose 'all' or one of {SEASONS}")
 
     def row(section, label, fn):
         return section, label, [fn(s.metrics, s.inputs) for s in suite]
@@ -378,10 +420,19 @@ def comparison_rows(suite: list[Scenario]) -> list[tuple[str, str, list[str]]]:
             )
         )
     rows.append(row("Alerts", "Warnings raised", lambda m, i: str(m["warning_count"])))
+    for name in SEASONS if season == "all" else (season,):
+        for label, key, fmt in SEASON_ROWS[name]:
+            rows.append(
+                row(
+                    f"Seasonal: {SEASON_LABELS[name]} (conceptual heuristics)",
+                    label,
+                    lambda m, i, n=name, k=key, f=fmt: f.format(m[f"{n}_{k}"]),
+                )
+            )
     return rows
 
 
-def comparison_csv(suite: list[Scenario]) -> str:
+def comparison_csv(suite: list[Scenario], season: str = "all") -> str:
     """The comparison table as CSV text: Section, Metric, then one column per scenario."""
     import csv
     import io
@@ -389,7 +440,7 @@ def comparison_csv(suite: list[Scenario]) -> str:
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
     writer.writerow(["Section", "Metric"] + [f"{s.scenario_id}: {s.name}" for s in suite])
-    for section, label, values in comparison_rows(suite):
+    for section, label, values in comparison_rows(suite, season):
         writer.writerow([section, label, *values])
     return buf.getvalue()
 

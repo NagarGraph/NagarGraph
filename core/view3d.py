@@ -16,9 +16,10 @@ from pyproj import Transformer
 from shapely.geometry import MultiPolygon, Polygon
 from shapely.ops import unary_union
 
+from core.buildings import FLOOR_HEIGHT_M  # building elevation = floors * FLOOR_HEIGHT_M
+from core.climate import SEASON_TINTS
 from core.roads import estimate_utm_crs
 
-FLOOR_HEIGHT_M = 3.2  # building elevation = floors * FLOOR_HEIGHT_M
 
 CAMERA_PRESETS: dict[str, dict[str, float]] = {
     "birdseye": {"pitch": 0, "bearing": 0, "zoom": 14.5},
@@ -180,12 +181,17 @@ def create_3d_deck(
     buildings_gdf: gpd.GeoDataFrame | None,
     camera_preset: str = "oblique",
     align_street_view: bool = True,
+    season: str = "all",
 ) -> pdk.Deck:
     """Build the interactive 3D deck (EPSG:4326 inputs; missing layers are skipped).
 
     Buildings are extruded to ``floors * 3.2`` m and coloured by land use. The
-    map supports mouse drag, rotate and zoom in every preset.
+    map supports mouse drag, rotate and zoom in every preset. ``season``
+    (``"monsoon"``, ``"summer"``, ``"winter"``; ``"all"`` for none) lays a subtle
+    translucent tint over the basemap: cool slate, warm daylight or pale cool light.
     """
+    if season != "all" and season not in SEASON_TINTS:
+        raise ValueError(f"Unknown season {season!r}; choose 'all' or one of {tuple(SEASON_TINTS)}")
     view_state = view_state_for(site_gdf, roads_gdf, camera_preset, align_street_view)
     site = _wgs84(site_gdf)
     nobuild = _wgs84(nobuild_gdf)
@@ -194,6 +200,19 @@ def create_3d_deck(
     buildings = _wgs84(buildings_gdf)
 
     layers: list[pdk.Layer] = []
+
+    if season in SEASON_TINTS:
+        minx, miny, maxx, maxy = site.total_bounds
+        pad = 0.5  # degrees: far beyond the visible area, so the whole basemap is tinted
+        ring = [[minx - pad, miny - pad], [maxx + pad, miny - pad], [maxx + pad, maxy + pad],
+                [minx - pad, maxy + pad], [minx - pad, miny - pad]]
+        layers.append(
+            _polygon_layer(
+                "season-tint", [{"polygon": [ring]}],
+                filled=True, stroked=False, extruded=False,
+                get_fill_color=SEASON_TINTS[season], parameters=_FLAT,
+            )
+        )
 
     layers.append(
         _polygon_layer(

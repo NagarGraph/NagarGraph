@@ -156,3 +156,50 @@ def test_layout_geojson_export(world):
     assert {f["properties"]["scenario_id"] for f in allfc["features"]} == {"A", "B", "C"}
     assert {f["properties"]["layer"] for f in allfc["features"]} == {"roads", "parcels", "buildings"}
     json.dumps(allfc)  # serialisable
+
+
+def test_seasonal_metrics_in_every_scenario_and_round_trip(world):
+    from core.climate import SEASONS
+
+    _, _, suite = world
+    seasonal_keys = [{k for k in s.metrics if k.startswith(SEASONS)} for s in suite]
+    assert seasonal_keys[0] == seasonal_keys[1] == seasonal_keys[2]
+    assert {"monsoon_impervious_ratio_pct", "monsoon_water_buffer_safety_pct", "monsoon_flood_resilience_score",
+            "summer_green_cooling_coverage_pct", "summer_heat_island_index", "summer_thermal_comfort_score",
+            "winter_aspect_ratio", "winter_open_space_exposure_score"} <= seasonal_keys[0]
+    for s in suite:
+        assert set(s.seasonal_warnings) == set(SEASONS)
+        assert "conceptual" in s.seasonal_assumptions["status"]
+        back = scenario_from_json(scenario_to_json(s))
+        assert back.metrics == s.metrics
+        assert back.seasonal_warnings == s.seasonal_warnings
+        assert back.seasonal_assumptions == s.seasonal_assumptions
+    # winter spacing comes from each scenario's own road spacing
+    assert [s.metrics["winter_road_spacing_m"] for s in suite] == [120, 96, 138]
+
+
+def test_old_files_without_seasonal_block_still_load(world):
+    import json as _json
+
+    from core.scenarios import scenario_to_dict
+
+    d = scenario_to_dict(world[2][0])
+    d.pop("seasonal")
+    back = scenario_from_dict(_json.loads(_json.dumps(d)))
+    assert back.seasonal_warnings == {} and back.seasonal_assumptions == {}
+
+
+def test_comparison_rows_by_season(world):
+    from core.scenarios import comparison_csv, comparison_rows
+
+    _, _, suite = world
+    sections = lambda season: {sec for sec, _, _ in comparison_rows(suite, season)}  # noqa: E731
+    monsoon_only = {s for s in sections("monsoon") if s.startswith("Seasonal")}
+    assert monsoon_only == {"Seasonal: Monsoon (Heavy Rain) (conceptual heuristics)"}
+    assert len([s for s in sections("all") if s.startswith("Seasonal")]) == 3
+    assert not [s for s in sections("winter") if "Monsoon" in s or "Summer" in s]
+    assert "Flood resilience score" in comparison_csv(suite, "monsoon")
+    assert "Flood resilience score" not in comparison_csv(suite, "winter")
+    assert all(len(v) == 3 for _, _, v in comparison_rows(suite, "summer"))
+    with pytest.raises(ValueError, match="Unknown season"):
+        comparison_rows(suite, "autumn")

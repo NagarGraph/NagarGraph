@@ -46,6 +46,7 @@ If a file cannot be used, the app shows what is wrong and a minimal valid exampl
 | Road angle | 0 to 180 degrees, default 0 | Rotation of the grid |
 | Land use (%) | Residential 50, Commercial 15, Park 15, Roads and utilities 20 | Must add to 100. Residential, commercial and park are applied to parcel area in those proportions; road space comes from the spacing, not from this slider |
 | Target population | 1,000 to 1,000,000, default 40,000 | What capacity is compared against |
+| Weather / Season Condition | All Seasons Overview (default), Monsoon (Heavy Rain), Summer (Peak Heat), Winter (Solar & Wind) | Which seasonal indices and warnings are shown, and the basemap tint (see A5b). Metrics for all seasons are always computed |
 | Building assumptions | Setback 5 m, 4 residential floors, 3 commercial floors, household size 4.0 | Drive footprints and capacity |
 
 If the land-use sliders do not add to 100, parcels and buildings are not generated and a message says so.
@@ -67,9 +68,34 @@ Top to bottom:
      **45° City Model** (tilted overview) or **Street-Level View** (low eye-level view down the main
      avenue). In every view, drag to pan, right-drag or Ctrl + drag to rotate and tilt, scroll to zoom,
      and hover for details.
-5. **Scenario Evaluation Metrics**: land use target vs actual, constraint violations, road
+5. **Seasonal Resilience (conceptual)**: metrics and weather-specific warnings for the selected season
+   (see A5b).
+6. **Scenario Evaluation Metrics**: land use target vs actual, constraint violations, road
    connectivity, population vs target.
-6. **Assumptions, Formulas & Limitations**: the exact definitions (also in Part B).
+7. **Assumptions, Formulas & Limitations**: the exact definitions (also in Part B).
+
+## A5b. Seasonal / weather conditions
+
+The **Weather / Season Condition** selector changes what you see, not the layout itself:
+
+| Selection | Map tint | What is shown |
+|---|---|---|
+| All Seasons Overview | none | All three panels |
+| Monsoon (Heavy Rain) | cool slate | Impervious surface ratio, water-buffer safety, flood resilience score |
+| Summer (Peak Heat) | warm daylight | Green cooling coverage, heat island index, thermal comfort score |
+| Winter (Solar & Wind) | pale cool light | Average building height, road spacing, aspect ratio, open-space exposure score |
+
+Each panel lists weather-specific warnings (below). All seasonal indices are **conceptual planning
+heuristics**: simple formulas over the generated layout, useful for comparing options against each other,
+not simulations. The winter index covers solar access only; **wind is not modelled**.
+
+| Warning | Triggered when | What to try |
+|---|---|---|
+| Runoff warning | Impervious surfaces exceed 65% of net site area | More open space or park share, wider setbacks, fewer or narrower roads |
+| Water-buffer warning | Built (residential or commercial) parcels lie within 20 m of a no-build zone | Raise the park share so the water edge stays green; the zone is treated as water |
+| Heat warning | Green cooling coverage (parks plus street-tree proxy) is below 18% | More park share, tighter road grid with tree strips |
+| Heat-island warning | Heat island index above 60 | Less built-up area or more green |
+| Low-sunlight warning | Average building height is more than half the road spacing (aspect ratio above 0.5) | Wider spacing or fewer floors |
 
 ## A6. Scenario comparison view
 
@@ -82,7 +108,8 @@ Scenario A uses your sidebar settings. The others are fixed variations of it:
 | C | Green-Priority Offset | `offset_grid`, spacing x 1.15, park +5 points (residential and commercial trimmed proportionally) |
 
 You get side-by-side maps (2D) or one scenario at a time with the same 2D / 3D toggle and camera
-buttons, one table with every metric, the **Trade-Off Explorer**, and downloads (A8).
+buttons, one table with every metric, the **Trade-Off Explorer**, and downloads (A8). The season selector also adds matching rows to the comparison table and CSV
+(all three seasons for the overview), lists seasonal alerts per scenario under the table, and tints the maps.
 
 **Trade-Off Explorer.** Three sliders (population fit, green space, connectivity; 0 to 10) weight three
 0-to-1 scores. The result is a planner-priority ranking, **not** a claim that one design is best: change
@@ -174,7 +201,8 @@ GeoJSON --> validation.py --> roads.py --> parcels.py --> buildings.py --> metri
 | `core/roads.py` | `estimate_utm_crs`, `generate_road_network`: raw grid lines, clip to inset site, node, drop segments near no-build zones, classify arterial/secondary |
 | `core/parcels.py` | `extract_blocks_metric`, `subdivide_block`, `allocate_land_use`, `generate_parcels`, `landuse_breakdown` |
 | `core/buildings.py` | `BuildingAssumptions`, `generate_buildings`, `estimate_capacity` (returns number, `assumptions_dict`, disclaimer) |
-| `core/view3d.py` | `create_3d_deck` (returns a `pydeck.Deck`), `view_state_for`, `CAMERA_PRESETS`, `building_elevation` |
+| `core/view3d.py` | `create_3d_deck` (returns a `pydeck.Deck`, optional season tint), `view_state_for`, `CAMERA_PRESETS`, `building_elevation` |
+| `core/climate.py` | `evaluate_seasonal_performance` (one season), `evaluate_all_seasons`, `flatten_seasonal`; every result carries `assumptions_dict` and a conceptual disclaimer |
 | `core/metrics.py` | `compute_*` functions and `evaluate_scenario` (metrics plus warning strings) |
 | `core/scenarios.py` | `generate_scenario_suite`, JSON round trip, `comparison_rows`/`comparison_csv`, `layout_geojson`, `tradeoff_scores` |
 | `core/schemas.py` | `PlanningTargets`, `ScenarioResult` dataclasses from the first iteration; not used by the pipeline now |
@@ -235,6 +263,22 @@ Nodes are segment end points rounded to 1 mm; edges are segments (road segments 
 `max_feasible = net_area * coverage * residential_floors * efficiency / net_area_per_household * household_size`;
 a target above it is reported as infeasible instead of as a shortfall.
 
+**Seasonal indices** (conceptual planning heuristics, `core/climate.py`; areas in UTM m², net area = site minus no-build)
+
+Monsoon:
+`impervious_ratio = area(road right-of-way ∪ building footprints) / net area` (right-of-way: centreline buffered 6 m / 4 m, clipped to the site). Runoff warning when `> 0.65`.
+`water_buffer_safety_pct = 100 * (1 - built parcels within 20 m of a no-build zone / all parcels)`; park parcels are never counted as unsafe; all `no_build` zones are treated as water; 100 when there are none.
+`flood_resilience = 100 * (0.6 * (1 - impervious_ratio) + 0.4 * water_buffer_safety_pct / 100)`.
+
+Summer:
+`green_cooling_coverage = (park parcel area + road length * 3 m tree strip) / net area` (the street-tree corridor proxy). Heat warning when `< 0.18`.
+`heat_island_index = 100 * clamp(impervious_ratio - 0.5 * green_cooling_coverage, 0, 1)`. Warning when `> 60`.
+`thermal_comfort = 100 * (0.6 * min(1, green_cooling_coverage / 0.30) + 0.4 * (1 - heat_island_index / 100))`.
+
+Winter:
+`aspect_ratio = avg_building_height / road_spacing_m` with `avg_building_height = mean(floors) * 3.2 m`; the spacing is the scenario's road spacing (estimated as `2 * net area / road length` if not supplied).
+`open_space_exposure = 100 * max(0, 1 - aspect_ratio)`. Low-sunlight warning when `aspect_ratio > 0.5`.
+
 **Trade-off scores** (0 to 1)
 `population_fit = max(0, 1 - abs(delta_pct) / 50)`
 `green_space = min(1, park_actual_pct / 30)`
@@ -256,7 +300,9 @@ a target above it is reported as infeasible instead of as a shortfall.
 | Building assumptions | see A4 plus coverage 0.5, efficiency 0.8, 75 m² per household | `buildings.BuildingAssumptions` |
 | Deviation / violation / population tolerances | 5 pp / 0.01 m² / 5% | `metrics.py` |
 | Scenario B / C factors | +30 deg, x0.8 / x1.15, +5 pp | `scenarios.py` |
-| 3D floor height | 3.2 m per floor | `view3d.FLOOR_HEIGHT_M` |
+| Floor height (3D and winter aspect ratio) | 3.2 m per floor | `buildings.FLOOR_HEIGHT_M` |
+| Seasonal thresholds and weights | runoff 65%, water buffer 20 m, green 18% (full score at 30%), tree strip 3 m, heat island 60, aspect ratio 0.5, weights 0.6/0.4 | `climate.py` |
+| Season tints (RGBA) | slate, warm daylight, pale cool | `climate.SEASON_TINTS` |
 | 3D camera presets | birdseye (pitch 0, zoom 14.5), oblique (pitch 55, bearing 30, zoom 15.2), street level (pitch 80, bearing 45, zoom 17.5) | `view3d.CAMERA_PRESETS` |
 | 3D road widths / colours | 12 m arterial, 8 m secondary; colour constants | `view3d.py` |
 
@@ -265,7 +311,7 @@ reach no-build zones (the violation metric will show it).
 
 ## Testing
 
-`python -m pytest` runs 107 tests:
+`python -m pytest` runs 132 tests (about 70 seconds to 2 minutes):
 
 | File | Covers |
 |---|---|
@@ -275,8 +321,9 @@ reach no-build zones (the violation metric will show it).
 | `test_metrics.py` | A hand-calculated 200 m x 200 m site: exact areas, shares, 0.00 m² violation, node degrees (asserted to 2 decimals) |
 | `test_scenarios.py` | Three distinct reproducible scenarios, identical metric keys, JSON/CSV/GeoJSON export and round trip, trade-off scoring |
 | `test_edge_cases.py` | Narrow L-shaped site, 300 m x 300 m site, constraint-heavy site (45% no-build), MultiPolygon site, site with a hole, extreme spacings, fully blocked site, malformed GeoJSON |
-| `test_view3d.py` | 3D deck layers and draw order, extrusion heights (floors x 3.2), land-use colours, camera presets, street-level alignment, missing layers, other CRS |
-| `test_app_smoke.py` | Headless Streamlit runs of both modes, download buttons, friendly errors for bad site files, 2D/3D toggle and camera buttons |
+| `test_view3d.py` | 3D deck layers and draw order, extrusion heights (floors x 3.2), land-use colours, camera presets, street-level alignment, missing layers, other CRS, season tint layer |
+| `test_climate.py` | Hand-verified seasonal maths on the 200 m x 200 m site: monsoon imperviousness (7.01%) and water-buffer safety (50%), runoff warning above 65%, summer green coverage, winter aspect ratio and low-sunlight warnings, degenerate inputs |
+| `test_app_smoke.py` | Headless Streamlit runs of both modes, download buttons, friendly errors for bad site files, 2D/3D toggle and camera buttons, season selector, tints and seasonal alerts |
 
 Edge-case outcome: the edge-site fixtures and extra probes (40 m site, 20 m strip, 99% blocked,
 sliver zones, run with warnings promoted to errors) found no Shapely empty-geometry, `MultiPolygon`
@@ -303,6 +350,10 @@ clearance is now 7 m and a sweep of both patterns, spacings 40 to 300 m and angl
   camera angle you can drag around in, not a walkable first-person view. Basemap tiles are fetched
   from the internet at view time. The street-level preset keeps pitch 80 and zoom 17.5 but turns its
   bearing to look down the avenue nearest the site centre (45 degrees only when no roads exist).
+- **Seasonal indices are heuristics.** No rainfall, soil, terrain, climate files, sun angle or wind; the
+  winter label says "Solar & Wind" but only solar access (aspect ratio) is scored. Water-buffer safety treats
+  every no-build zone as water. The tree-strip proxy assumes trees along every road. Scores compare
+  layouts with each other and are not calibrated to any standard.
 - **Single no-build type.** All `no_build` zones are treated identically; no buffers by zone class.
 - **Projection.** Local UTM zone of the centroid; very large or multi-zone sites lose accuracy.
 - **Performance.** Cost grows as spacing shrinks and as the site grows; generating A/B/C for the sample
@@ -312,6 +363,9 @@ clearance is now 7 m and a sweep of both patterns, spacings 40 to 300 m and angl
 
 - Add a road pattern: extend `PATTERNS` and `_raw_lines` in `core/roads.py`; add a case to
   `test_roads.py`. Everything downstream is pattern-agnostic.
+- Add a seasonal index: compute it in `core/climate.py` (it is included automatically by `flatten_seasonal`),
+  add a row to `SEASON_ROWS` in `core/scenarios.py`, a display in `render_seasonal_panel` in `app.py`, and
+  document it above.
 - Add a metric: compute it in `core/metrics.py`, add it to `flatten_metrics` and `comparison_rows` in
   `core/scenarios.py`, document it here and in `render_assumptions_panel` in `app.py`. The flat metric
   keys must stay identical across scenarios (a test enforces this). Bump the scenario file `VERSION`
