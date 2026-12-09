@@ -1,0 +1,35 @@
+{
+  "type": "FeatureCollection",
+  "name": "sample_site",
+  "crs": { "type": "name", "properties": { "name": "urn:ogc:def:crs:EPSG::4326" } },
+  "features": [
+    {
+      "type": "Feature",
+      "properties": { "type": "site", "name": "Sample Greenfield Site", "area_approx_m2": 1000000 },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [79.0000, 21.1000],
+          [79.0096, 21.1000],
+          [79.0096, 21.1090],
+          [79.0000, 21.1090],
+          [79.0000, 21.1000]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "type": "no_build", "name": "Protected Water Body", "reason": "water_body" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [79.0035, 21.1035],
+          [79.0060, 21.1035],
+          [79.0060, 21.1055],
+          [79.0035, 21.1055],
+          [79.0035, 21.1035]
+        ]]
+      }
+    }
+  ]
+}
