@@ -31,6 +31,7 @@ from core.climate import (
     evaluate_all_seasons,
 )
 from core.metrics import evaluate_scenario
+from core.osm_context import fetch_osm_no_build, merge_osm_into_analysis
 from core.prompt_parser import LLMConfig, parse_planning_prompt_ex
 from core.parcels import generate_parcels
 from core.roads import PATTERNS, generate_road_network
@@ -46,6 +47,7 @@ from core.scenarios import (
 )
 from core.validation import ValidationError, load_and_analyze
 from core.view3d import (
+    AUTO_NOBUILD_FILL_COLOR,
     COMMERCIAL_COLOR,
     NOBUILD_LINE_COLOR,
     PARK_COLOR,
@@ -65,6 +67,7 @@ USE_STYLE = {
 LEGEND = [
     ("Site boundary", "#1f4ed8"),
     ("No-build zone", "#e63946"),
+    ("Existing highway / river (OSM)", "#f59e0b"),
     ("Residential", USE_STYLE["residential"][0]),
     ("Commercial", USE_STYLE["commercial"][0]),
     ("Park / open space", USE_STYLE["park"][0]),
@@ -74,7 +77,7 @@ LEGEND = [
 ]
 
 
-def build_map(site_geom, no_build_geoms, roads, parcels, buildings, legend=True, season="all"):
+def build_map(site_geom, no_build_geoms, roads, parcels, buildings, legend=True, season="all", auto_nobuild=None):
     """Folium map with consistent land-use styling, framed on the site (or the layers)."""
     if site_geom is not None:
         minx, miny, maxx, maxy = site_geom.bounds
@@ -128,6 +131,16 @@ def build_map(site_geom, no_build_geoms, roads, parcels, buildings, legend=True,
             mapping(zone),
             tooltip="No-build zone",
             style_function=lambda _: {"color": "red", "weight": 2, "fillColor": "red", "fillOpacity": 0.4},
+        ).add_to(fmap)
+    # Auto-detected OSM infrastructure: amber and dashed, so it reads differently from manual zones.
+    if auto_nobuild is not None and len(auto_nobuild):
+        folium.GeoJson(
+            auto_nobuild[["name", "geometry"]].__geo_interface__,
+            name="Existing infrastructure (OSM)",
+            tooltip=folium.GeoJsonTooltip(fields=["name"], aliases=["Auto-protected (OSM)"]),
+            style_function=lambda _: {
+                "color": "#b45309", "weight": 2, "dashArray": "6 4", "fillColor": "#f59e0b", "fillOpacity": 0.5,
+            },
         ).add_to(fmap)
     if legend:
         legend_html = (
@@ -282,6 +295,13 @@ season_label = st.sidebar.selectbox("Weather / Season Condition", list(SEASON_LA
 season = next(key for key, label in SEASON_LABELS.items() if label == season_label)
 st.sidebar.caption("Seasonal indices are conceptual heuristics. Wind is not modelled.")
 
+st.sidebar.header("Existing infrastructure")
+osm_auto = st.sidebar.checkbox(
+    "Auto-protect existing highways & rivers (OSM)", value=True, key="w_osm_auto",
+    help="Looks up major roads, railways, rivers and lakes inside the site on OpenStreetMap and keeps "
+         "them clear as no-build zones. Needs an internet connection; results are cached for an hour.",
+)
+
 st.sidebar.header("Building assumptions")
 setback = st.sidebar.slider("Setback (m)", 0.0, 12.0, 5.0, step=0.5)
 res_floors = st.sidebar.slider("Residential floors", 1, 12, 4, key="w_res_floors")
@@ -303,6 +323,15 @@ assumptions = BuildingAssumptions(
     commercial_floors=com_floors,
     household_size=household_size,
 )
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_osm_no_build(site_wkt: str):
+    """OSM no-build zones for a site, keyed by its geometry WKT so slider changes never re-query the network."""
+    from shapely import wkt
+
+    site = gpd.GeoDataFrame(geometry=[wkt.loads(site_wkt)], crs=4326)
+    return fetch_osm_no_build(site)
+
 
 @st.cache_data(show_spinner=False)
 def cached_suite(site_json, nobuild_json, base_args, assumption_args):
@@ -380,7 +409,8 @@ def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, bui
     st.session_state.setdefault(cam_key, "oblique")
     view = st.radio("Map view", ["2D Map", "3D City & Street View"], horizontal=True, key=f"{prefix}_view_mode")
     if view == "2D Map":
-        fmap = build_map(analysis.site, analysis.no_build, roads, parcels, buildings, season=season)
+        fmap = build_map(manual_analysis.site, manual_analysis.no_build, roads, parcels, buildings, season=season,
+                         auto_nobuild=auto_gdf)
         if season != "all":
             st.caption(f"Season view: {SEASON_LABELS[season]}. The basemap is lightly tinted to match.")
         st_folium(fmap, height=height, use_container_width=True, returned_objects=[], key=f"{prefix}_map_2d{suffix}")
@@ -400,7 +430,10 @@ def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, bui
         )
     preset = st.session_state[cam_key]
     try:
-        deck = create_3d_deck(site_gdf, nobuild_gdf, roads, parcels, buildings, camera_preset=preset, season=season)
+        deck = create_3d_deck(
+            site_gdf, manual_nobuild_gdf, roads, parcels, buildings, camera_preset=preset, season=season,
+            auto_nobuild_gdf=auto_gdf,
+        )
     except Exception as exc:  # shown as guidance, not a stack trace
         st.error(f"The 3D view could not be built ({type(exc).__name__}: {exc}). The 2D map is still available.")
         return
@@ -411,6 +444,7 @@ def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, bui
         ("Park / open space", _hex(PARK_COLOR)),
         ("Roads", _hex(ROAD_COLOR)),
         ("No-build zone", _hex(NOBUILD_LINE_COLOR)),
+        ("Existing highway / river (OSM)", _hex(AUTO_NOBUILD_FILL_COLOR)),
         ("Site boundary", _hex(SITE_LINE_COLOR)),
     ]
     st.markdown(
@@ -602,7 +636,8 @@ def render_comparison(analysis, site_gdf, nobuild_gdf):
         for col, s in zip(st.columns(len(suite)), suite):
             with col:
                 st.markdown(f"**{s.scenario_id}: {s.name}**")
-                fmap = build_map(analysis.site, analysis.no_build, s.roads, s.parcels, s.buildings, legend=False, season=season)
+                fmap = build_map(manual_analysis.site, manual_analysis.no_build, s.roads, s.parcels, s.buildings, legend=False,
+                                season=season, auto_nobuild=auto_gdf)
                 st_folium(fmap, height=420, use_container_width=True, returned_objects=[], key=f"cmp_map_{s.scenario_id}")
         st.caption("Select a single scenario above to explore it in 3D.")
     else:
@@ -747,6 +782,21 @@ for message in analysis.warnings:
     st.warning(message)
 
 site_gdf = gpd.GeoDataFrame(geometry=[analysis.site], crs=4326)
+manual_analysis = analysis  # the file's own no-build zones, drawn in red
+manual_nobuild_gdf = gpd.GeoDataFrame(geometry=manual_analysis.no_build, crs=4326)
+auto_gdf = None
+if osm_auto:
+    with st.spinner("Checking OpenStreetMap for existing highways and rivers..."):
+        auto_gdf, osm_warning = cached_osm_no_build(analysis.site.wkt)
+    if osm_warning:
+        st.warning(osm_warning)
+    elif len(auto_gdf):
+        names = ", ".join(sorted(set(auto_gdf["name"])))
+        st.info(f"Auto-protected from OpenStreetMap: {names}. Uncheck the sidebar option to ignore them.")
+    if not len(auto_gdf):
+        auto_gdf = None
+    else:
+        analysis = merge_osm_into_analysis(analysis, auto_gdf)  # engine sees manual + auto zones
 nobuild_gdf = gpd.GeoDataFrame(geometry=analysis.no_build, crs=4326)
 if mode == "Scenario comparison":
     if not shares_ok:

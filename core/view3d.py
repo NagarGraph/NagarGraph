@@ -45,6 +45,8 @@ SITE_LINE_COLOR = [31, 78, 216, 255]
 SITE_FILL_COLOR = [31, 78, 216, 22]
 NOBUILD_FILL_COLOR = [30, 144, 220, 190]  # translucent teal-blue (water)
 NOBUILD_LINE_COLOR = [220, 38, 38, 255]  # red hazard border
+AUTO_NOBUILD_FILL_COLOR = [245, 158, 11, 200]  # amber: infrastructure auto-detected from OpenStreetMap
+AUTO_NOBUILD_LINE_COLOR = [180, 83, 9, 255]
 TREE_TRUNK_COLOR = [110, 78, 52, 255]
 TREE_CANOPY_COLORS = ([34, 139, 74, 245], [52, 168, 83, 245], [27, 120, 66, 245])  # three greens
 GROUND_TINTS = {
@@ -318,6 +320,7 @@ def create_3d_deck(
     camera_preset: str = "oblique",
     align_street_view: bool = True,
     season: str = "all",
+    auto_nobuild_gdf: gpd.GeoDataFrame | None = None,
 ) -> pdk.Deck:
     """Build the interactive 3D deck (EPSG:4326 inputs; missing layers are skipped).
 
@@ -332,6 +335,7 @@ def create_3d_deck(
     view_state = view_state_for(site_gdf, roads_gdf, camera_preset, align_street_view)
     site = _wgs84(site_gdf)
     nobuild = _wgs84(nobuild_gdf)
+    auto_nobuild = _wgs84(auto_nobuild_gdf)
     roads = _wgs84(roads_gdf)
     parcels = _wgs84(parcels_gdf)
     buildings = _wgs84(buildings_gdf)
@@ -411,6 +415,31 @@ def create_3d_deck(
                 "PathLayer", data=_outline_records(nobuild, NOBUILD_BORDER_ELEVATION_M, "No-build zone (protected)"),
                 id="no-build-border", get_path="path", get_width=3, width_units=_LITERAL("pixels"), width_min_pixels=2,
                 get_color=NOBUILD_LINE_COLOR, cap_rounded=True, joint_rounded=True, pickable=False,
+            )
+        )
+
+    if auto_nobuild is not None:  # existing highways / rivers from OSM, amber to stand apart from manual zones
+        layers.append(
+            _polygon_layer(
+                "no-build-auto",
+                _polygon_records(
+                    auto_nobuild,
+                    lambda r: {
+                        "elevation": NOBUILD_ELEVATION_M + 0.05,
+                        "tooltip": f"{r['name'] if 'name' in r.index else 'Existing infrastructure'} (OSM, protected)",
+                    },
+                ),
+                filled=True, stroked=False, extruded=True, wireframe=False, pickable=True,
+                get_elevation="elevation", get_fill_color=AUTO_NOBUILD_FILL_COLOR, material=False,
+            )
+        )
+        layers.append(
+            pdk.Layer(
+                "PathLayer",
+                data=_outline_records(auto_nobuild, NOBUILD_BORDER_ELEVATION_M, "Existing infrastructure (OSM, protected)"),
+                id="no-build-auto-border", get_path="path", get_width=2, width_units=_LITERAL("pixels"),
+                width_min_pixels=2, get_color=AUTO_NOBUILD_LINE_COLOR, cap_rounded=True, joint_rounded=True,
+                pickable=False,
             )
         )
 
