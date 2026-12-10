@@ -318,7 +318,8 @@ def test_llm_only_fills_what_the_rules_missed():
     assert result.targets["residential_floors"] == 6 and result.targets["season"] == "winter"
     assert any("park share to 25% (AI-assisted)" in c for c in result.changes)
     assert not any("population" in c and "AI" in c for c in result.changes)
-    assert t.calls[0][1] == "a green town for 50k people"  # only the prompt text is sent
+    sent = t.calls[0][1]  # the request plus the current numeric settings; never the site
+    assert sent.endswith("REQUEST: a green town for 50k people") and sent.startswith("CURRENT settings: {")
 
 
 @pytest.mark.parametrize(
@@ -402,8 +403,9 @@ def test_real_http_transport_against_a_local_server():
     assert result.targets["target_population"] == 50_000  # rules
     assert (result.targets["park_pct"], result.targets["road_angle_deg"]) == (25, 30)  # model
     assert seen["path"] == "/v1/chat/completions" and seen["auth"] == "Bearer test-key"
-    assert seen["body"]["model"] == "m" and seen["body"]["messages"][1]["content"] == "a leafy district for 50k people"
-    assert "site" not in json.dumps(seen["body"]["messages"][1])
+    assert seen["body"]["model"] == "m" and seen["body"]["response_format"] == {"type": "json_object"}
+    assert seen["body"]["messages"][1]["content"].endswith("REQUEST: a leafy district for 50k people")
+    assert "geometry" not in json.dumps(seen["body"]["messages"][1])
 
 
 def test_http_error_status_falls_back_quietly():
@@ -429,3 +431,224 @@ def test_http_error_status_falls_back_quietly():
         server.shutdown()
     assert not result.llm_used and "HTTP 401" in result.llm_error and "bad-key" not in result.llm_error
     assert result.targets["target_population"] == 50_000
+
+
+# ---- civic facilities, amenities and protection ----------------------------------------------------
+
+
+def run(text, **overrides):
+    return parse_planning_prompt(text, {**CUR, **overrides})
+
+
+def test_civic_counts_are_extracted_as_absolute_totals():
+    t, changes = run("a town with 2 hospitals, 1 police station and 3 schools")
+    assert (t["hospitals"], t["police"], t["schools"]) == (2, 1, 3)
+    assert any("hospitals" in c and "Set to 2" in c for c in changes)
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("two hospitals", (2, 0, 0)),
+        ("a hospital and a school", (1, 0, 1)),
+        ("one police station", (0, 1, 0)),
+        ("3 health centers", (3, 0, 0)),
+        ("police station, 4 public schools", (0, 1, 4)),
+    ],
+)
+def test_civic_phrasings(text, expected):
+    t, _ = run(text)
+    assert (t["hospitals"], t["police"], t["schools"]) == expected
+
+
+def test_civic_counts_do_not_leak_into_population_or_shares():
+    t, _ = run("2 hospitals, 1 police station, 50k people, 30% parks")
+    assert t["target_population"] == 50_000 and t["park_pct"] == 30
+    assert (t["hospitals"], t["police"]) == (2, 1)
+
+
+def test_civic_is_unchanged_when_not_mentioned():
+    t, _ = run("30% parks", hospitals=3, police=2, schools=5)
+    assert (t["hospitals"], t["police"], t["schools"]) == (3, 2, 5)
+
+
+def test_gym_parks_on_and_off():
+    assert run("parks with outdoor gym courts", gym_parks=False)[0]["gym_parks"] is True
+    assert run("no gym parks please")[0]["gym_parks"] is False
+    assert run("a layout without sports courts")[0]["gym_parks"] is False
+    assert run("30% parks")[0]["gym_parks"] is True  # untouched
+
+
+def test_avoid_highways_flag():
+    assert run("avoid highways", avoid_highways=False)[0]["avoid_highways"] is True
+    assert run("protect the existing river", avoid_highways=False)[0]["avoid_highways"] is True
+    t, changes = run("ignore highways")
+    assert t["avoid_highways"] is False and any("Ignoring" in c for c in changes)
+
+
+def test_building_height_in_metres_becomes_floors():
+    t, _ = run("buildings 16 m tall")
+    assert t["residential_floors"] == 5 and t["commercial_floors"] == 5
+
+
+# ---- iterative refinement ----------------------------------------------------------------------------
+
+
+def test_follow_up_adds_a_police_station_to_the_current_count_and_raises_parks():
+    state = {**CUR, "target_population": 40_000, "police": 0}  # automatic: 2 police stations for 40,000 people
+    t, changes = parse_planning_prompt("now add a police station and increase parks by 10%", state)
+    assert t["police"] == 3  # the automatic 2, plus one
+    assert t["park_pct"] == 25  # 15 + 10 points
+    assert sum(t[k] for k in SHARE_KEYS) == 100
+    assert any("Added 1 (now 3)" in c for c in changes) and any("park share to 25%" in c for c in changes)
+    assert t["target_population"] == 40_000 and t["road_spacing_m"] == 120  # nothing else reset
+
+
+def test_follow_up_builds_on_an_explicit_earlier_count():
+    t, _ = parse_planning_prompt("add another hospital", {**CUR, "hospitals": 2})
+    assert t["hospitals"] == 3
+
+
+def test_a_chain_of_prompts_accumulates():
+    state = dict(CUR)
+    for text in ("50k people with 30% parks", "now add 2 schools", "increase parks by 10%", "rotate 30 degrees",
+                 "reduce commercial by 5%"):
+        state, _ = parse_planning_prompt(text, state)
+    assert state["target_population"] == 50_000
+    assert state["park_pct"] >= 40  # 30 + 10, nudged up when commercial was trimmed and the rest re-balanced
+    assert state["schools"] == 7  # 5 automatic for 50,000 people, plus the 2 added
+    assert state["road_angle_deg"] == 30
+    assert sum(state[k] for k in SHARE_KEYS) == 100 and state["commercial_pct"] < 15
+
+
+@pytest.mark.parametrize(
+    "text, key, expected",
+    [
+        ("increase parks by 10%", "park_pct", 25),
+        ("reduce residential by 20 percent", "residential_pct", 30),
+        ("10% more parks", "park_pct", 25),
+        ("5% less commercial", "commercial_pct", 10),
+        ("boost green space by 5 points", "park_pct", 20),
+    ],
+)
+def test_relative_share_changes_are_percentage_points(text, key, expected):
+    t, _ = run(text)
+    assert t[key] == expected and sum(t[k] for k in SHARE_KEYS) == 100
+
+
+def test_explicit_target_beats_a_relative_change_for_the_same_share():
+    t, _ = run("increase parks to 30%")
+    assert t["park_pct"] == 30
+    t, _ = run("increase parks by 10% and parks to 40%")
+    assert t["park_pct"] == 40
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("add 10k people", 50_000),
+        ("increase the population by 20%", 48_000),
+        ("reduce population by 10000", 30_000),
+        ("5k more people", 45_000),
+        ("add 1 lakh people", 140_000),
+    ],
+)
+def test_relative_population_changes(text, expected):
+    t, _ = run(text)
+    assert t["target_population"] == expected
+
+
+def test_relative_population_is_clamped():
+    assert run("reduce population by 90k")[0]["target_population"] == 1_000
+
+
+def test_state_is_never_mutated_and_new_keys_default_safely():
+    state = {"target_population": 10_000}
+    before = copy.deepcopy(state)
+    t, _ = parse_planning_prompt("add a school", state)
+    assert state == before
+    assert t["schools"] >= 1 and t["gym_parks"] is True and t["avoid_highways"] is True
+
+
+def test_the_current_state_is_sent_to_the_model_for_follow_ups():
+    reply = json.dumps({"police_stations": 3, "park_pct": 25})
+    t = fake(reply)
+    result = parse_planning_prompt_ex("make it a bit greener and add policing", {**CUR, "police": 2},
+                                      api_key="k", llm_transport=t)
+    assert '"police": 2' in t.calls[0][1] and '"park_pct": 15' in t.calls[0][1]
+    assert result.targets["police"] == 3 and result.targets["park_pct"] == 25 and result.llm_used
+
+
+def test_llm_civic_and_flags_are_sanitised_and_rules_win():
+    ext = sanitize_llm_fields({"hospitals": 2, "police_stations": 1000, "schools": -3, "gym_parks": "yes",
+                               "avoid_highways": False, "park_pct": 400})
+    assert ext.civic == {"hospitals": (2, False), "police": (50, False)}
+    assert ext.gym_parks is None and ext.avoid_highways is False and ext.shares == {"park_pct": 100}
+    t = fake(json.dumps({"hospitals": 9, "schools": 4}))
+    result = parse_planning_prompt_ex("3 hospitals please", CUR, api_key="k", llm_transport=t)
+    assert result.targets["hospitals"] == 3 and result.targets["schools"] == 4  # rules win; model fills the rest
+    assert any("(AI-assisted)" in c and "schools" in c for c in result.changes)
+
+
+# ---- providers: structured JSON output ---------------------------------------------------------------
+
+
+def test_config_for_key_picks_the_provider():
+    g = pp.config_for_key("AIzaSyExample")
+    assert (g.provider, g.base_url, g.model) == ("gemini", pp.GEMINI_BASE_URL, pp.GEMINI_MODEL)
+    o = pp.config_for_key("sk-123")
+    assert (o.provider, o.base_url, o.model) == ("openai", pp.DEFAULT_LLM_BASE_URL, pp.DEFAULT_LLM_MODEL)
+    assert pp.config_for_key("opaque", provider="gemini").provider == "gemini"
+    assert "AIza" not in repr(g) and "sk-123" not in repr(o)
+
+
+def _serve(handler_reply):
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    seen = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            seen["path"] = self.path
+            seen["headers"] = {k.lower(): v for k, v in self.headers.items()}
+            seen["body"] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            data = json.dumps(handler_reply).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, seen
+
+
+def test_gemini_request_uses_json_mime_type_and_a_header_key():
+    text = json.dumps({"hospitals": 2, "police_stations": 1, "park_pct": 30})
+    server, seen = _serve({"candidates": [{"content": {"parts": [{"text": text}]}}]})
+    try:
+        config = LLMConfig(api_key="AIza-test", base_url=f"http://127.0.0.1:{server.server_port}/v1beta",
+                           model="gemini-test", timeout_s=5, provider="gemini")
+        result = parse_planning_prompt_ex("2 hospitals, 1 police station", CUR, llm_config=config)
+    finally:
+        server.shutdown()
+    assert seen["path"] == "/v1beta/models/gemini-test:generateContent"  # the key is not in the URL
+    assert seen["headers"]["x-goog-api-key"] == "AIza-test"
+    assert seen["body"]["generationConfig"]["response_mime_type"] == "application/json"
+    assert "systemInstruction" in seen["body"] and seen["body"]["contents"][0]["role"] == "user"
+    assert result.llm_used and result.targets["park_pct"] == 30
+    assert (result.targets["hospitals"], result.targets["police"]) == (2, 1)
+
+
+def test_provider_errors_fall_back_to_the_local_parser_without_leaking_the_key():
+    def boom(config, system_prompt, user_text):
+        raise ConnectionError("AIza-secret-key refused")
+
+    result = parse_planning_prompt_ex("2 hospitals and 30% parks", CUR, api_key="AIza-secret-key", llm_transport=boom)
+    assert not result.llm_used and "AIza-secret-key" not in (result.llm_error or "")
+    assert result.targets["hospitals"] == 2 and result.targets["park_pct"] == 30  # zero-error fallback

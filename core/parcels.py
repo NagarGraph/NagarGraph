@@ -213,10 +213,20 @@ def allocate_land_use(
     return [lab or "residential" for lab in labels]
 
 
-def civic_requirements(target_population: float) -> dict[str, int]:
-    """Minimum facility counts: 1 hospital per 25,000, 1 police station per 30,000, 1 school per 12,000 people."""
+def civic_requirements(
+    target_population: float, overrides: dict[str, int] | None = None
+) -> dict[str, int]:
+    """Facility counts: 1 hospital per 25,000, 1 police station per 30,000, 1 school per 12,000 people.
+
+    ``overrides`` (``{"hospital": 2, ...}``) replace the population rule for the types the user asked for
+    by number; zero or a missing entry keeps the automatic count.
+    """
     pop = max(0.0, float(target_population))
-    return {t: max(1, math.ceil(pop / FACILITY_PER_POP[t])) for t in FACILITY_TYPES}
+    out = {t: max(1, math.ceil(pop / FACILITY_PER_POP[t])) for t in FACILITY_TYPES}
+    for t, n in (overrides or {}).items():
+        if t in out and n and int(n) > 0:
+            out[t] = int(n)
+    return out
 
 
 def assign_civic(
@@ -276,14 +286,16 @@ def assign_civic(
     return out_use, out_type, out_name
 
 
-def civic_summary(parcels: gpd.GeoDataFrame, target_population: float | None = None) -> dict[str, dict[str, int]]:
+def civic_summary(
+    parcels: gpd.GeoDataFrame, target_population: float | None = None, overrides: dict[str, int] | None = None
+) -> dict[str, dict[str, int]]:
     """Facilities present per type and, when a target population is given, the number required."""
     present = {t: 0 for t in FACILITY_TYPES}
     if len(parcels) and "facility_type" in parcels.columns:
         for t, n in parcels.loc[parcels["land_use"] == CIVIC_USE, "facility_type"].value_counts().items():
             if t in present:
                 present[t] = int(n)
-    required = civic_requirements(target_population) if target_population else {t: 0 for t in FACILITY_TYPES}
+    required = civic_requirements(target_population, overrides) if target_population else {t: 0 for t in FACILITY_TYPES}
     return {"present": present, "required": required}
 
 
@@ -432,6 +444,7 @@ def generate_parcels(
     min_parcel_area_m2: float = 250.0,
     road_half_widths: dict[str, float] | None = None,
     target_population: float | None = None,
+    civic_counts: dict[str, int] | None = None,
 ) -> gpd.GeoDataFrame:
     """Cut the site into labelled parcels.
 
@@ -478,7 +491,7 @@ def generate_parcels(
     arterial_row = road_right_of_way(arterial, widths) if len(arterial) else None
     labels = allocate_land_use(parcels_m, nobuild_m, arterial_row, shares)
     if target_population is not None and target_population > 0:
-        labels, ftypes, fnames = assign_civic(parcels_m, labels, arterial_row, civic_requirements(target_population))
+        labels, ftypes, fnames = assign_civic(parcels_m, labels, arterial_row, civic_requirements(target_population, civic_counts))
     else:
         ftypes = fnames = [None] * len(labels)
     parcels_m["land_use"] = labels

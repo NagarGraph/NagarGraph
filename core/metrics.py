@@ -192,6 +192,7 @@ def evaluate_scenario(
     capacity: CapacityEstimate,
     assumptions: BuildingAssumptions,
     road_half_widths: dict[str, float] | None = None,
+    civic_counts: dict[str, int] | None = None,
 ) -> ScenarioMetrics:
     """Compute all evaluation metrics and the human-readable warnings."""
     utm = estimate_utm_crs(site_gdf)
@@ -228,7 +229,7 @@ def evaluate_scenario(
                 f"{d.land_use.capitalize()} share is {d.deviation_pp:.2f} percentage points "
                 f"off target (actual {d.actual_pct:.2f}% vs target {d.target_pct:.2f}%)."
             )
-    civic = civic_summary(parcels_gdf, target_population)
+    civic = civic_summary(parcels_gdf, target_population, civic_counts)
     for t in FACILITY_TYPES:
         if civic["present"][t] < civic["required"][t]:
             warnings.append(

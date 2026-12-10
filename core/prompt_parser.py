@@ -17,6 +17,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Callable
 
+from core.buildings import FLOOR_HEIGHT_M
+
 # ---- Parameter model -------------------------------------------------------
 
 DEFAULTS: dict = {
@@ -31,7 +33,15 @@ DEFAULTS: dict = {
     "residential_floors": 4,
     "commercial_floors": 3,
     "season": "all",
+    "hospitals": 0,  # 0 = automatic (by population); otherwise the number requested
+    "police": 0,
+    "schools": 0,
+    "gym_parks": True,
+    "avoid_highways": True,
 }
+CIVIC_KEYS = ("hospitals", "police", "schools")
+CIVIC_NAMES = {"hospitals": "hospitals", "police": "police stations", "schools": "schools"}
+CIVIC_RANGE = (0, 50)
 SHARE_KEYS = ("residential_pct", "commercial_pct", "park_pct", "roads_pct")
 SHARE_LABELS = {
     "residential_pct": "residential share",
@@ -141,6 +151,44 @@ _SEASON_WORDS = {
 _SEASON_ALL = re.compile(r"\b(?:all[\s-]*seasons?|year[\s-]*round|every\s+season)\b", _I)
 
 
+# ---- Civic facilities, amenities, protection and relative edits -------------
+
+_NUMWORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+             "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+_COUNT = r"(?P<n>\d{1,2}|a|an|one|two|three|four|five|six|seven|eight|nine|ten)"
+_CIVIC_MOD = r"(?:(?:more|additional|extra|new|another|further|separate)\s+)*"
+_CIVIC_WORDS = {
+    "hospitals": r"hospitals?|health\s*cent(?:er|re)s?|clinics?|phcs?",
+    "police": r"police(?:\s*(?:and\s*emergency\s*)?(?:stations?|posts?))?|emergency\s*stations?",
+    "schools": r"(?:public\s+|primary\s+|high\s+)?schools?",
+}
+_CIVIC = {k: re.compile(rf"\b(?:{_COUNT}\s+)?{_CIVIC_MOD}(?:{w})\b", _I) for k, w in _CIVIC_WORDS.items()}
+_RELATIVE_CUE = re.compile(r"\b(?:add|another|more|additional|extra|plus|also|new|one\s+more)\b", _I)
+_GYM = re.compile(r"\b(?:gyms?|sports?\s*courts?|fitness|outdoor\s*gyms?|open[\s-]*air\s*gyms?)\b", _I)
+_GYM_NEG = re.compile(r"\b(?:no|without|skip|remove|disable|drop|exclude)\s+(?:\w+\s+){0,2}$", _I)
+_AVOID_ON = re.compile(
+    r"\b(?:avoid|protect|preserve|respect|keep\s+clear\s+of|stay\s+away\s+from|don'?t\s+build\s+(?:on|over|near))\s+"
+    r"(?:the\s+)?(?:existing\s+)?(?:major\s+)?(?:highways?|rivers?|railways?|waterways?|water|roads\s+and\s+rivers)\b", _I)
+_AVOID_OFF = re.compile(
+    r"\b(?:ignore|don'?t\s+(?:avoid|protect)|skip|no)\s+(?:the\s+)?(?:existing\s+)?(?:highways?|rivers?|osm|openstreetmap)\b", _I)
+_UP, _DOWN = r"increase|raise|boost|grow|expand|add|up", r"decrease|reduce|lower|cut|trim|shrink|drop|down"
+_PCT_UNIT = r"(?:%|per\s*cent|percent|percentage\s+points?|pp\b|points?\b)"
+_SHARE_REL = re.compile(
+    rf"\b(?P<dir>{_UP}|{_DOWN})\s+(?:the\s+)?(?:{_ALL_WORDS})\b\s*(?:share|area|land|space|zone|zones)?\s*"
+    rf"(?:by|with)\s*(?P<num>\d+(?:\.\d+)?)\s*{_PCT_UNIT}", _I)
+_SHARE_REL2 = re.compile(
+    rf"(?P<num>\d+(?:\.\d+)?)\s*{_PCT_UNIT}\s+(?P<dir>more|extra|additional|less|fewer)\s+(?:{_ALL_WORDS})\b", _I)
+_POP_REL = [
+    re.compile(rf"\b(?P<dir>{_UP}|{_DOWN})\s+(?:the\s+)?(?:target\s+)?(?:population|pop)\s+(?:by|with)\s*"
+               rf"(?P<num>{_NUM})\s*(?P<mult>{_MULT}|%|per\s*cent|percent)?", _I),
+    re.compile(rf"\b(?P<dir>add|plus|another|additional|extra|remove)\s+(?:an?\s+)?(?P<num>{_NUM})\s*(?P<mult>{_MULT})?\s*"
+               rf"(?:more\s+|extra\s+|additional\s+)?(?:{_POP_WORDS})\b", _I),
+    re.compile(rf"(?<![\w.])(?P<num>{_NUM})\s*(?P<mult>{_MULT})?\s*(?P<dir>more|extra|additional|fewer|less)\s+(?:{_POP_WORDS})\b", _I),
+]
+_HEIGHT_M = re.compile(r"(?P<m>\d{1,3}(?:\.\d+)?)\s*(?:m|meters?|metres?)\s*(?:tall|high)\b", _I)
+_NEGATIVE_DIRS = {"decrease", "reduce", "lower", "cut", "trim", "shrink", "drop", "down", "less", "fewer", "remove"}
+
+
 @dataclass
 class Extraction:
     """What was found in a prompt (before it is applied to the current settings)."""
@@ -156,11 +204,19 @@ class Extraction:
     season_note: str | None = None
     llm_fields: set[str] = field(default_factory=set)  # fields that came from the model, not the rules
     clamp_notes: dict[str, str] = field(default_factory=dict)
+    # Iterative refinement: edits relative to the current settings.
+    civic: dict[str, tuple[int, bool]] = field(default_factory=dict)  # key -> (count, relative to current)
+    gym_parks: bool | None = None
+    avoid_highways: bool | None = None
+    share_deltas: dict[str, float] = field(default_factory=dict)  # percentage points, signed
+    population_delta: tuple[str, float] | None = None  # ("abs", people) or ("pct", percent), signed
 
     def recognized(self) -> list[str]:
         names = {
             "population": self.population, "shares": self.shares or None, "pattern": self.pattern,
             "angle": self.angle, "spacing": self.spacing, "floors": self.floors, "season": self.season,
+            "civic": self.civic or None, "gym_parks": self.gym_parks, "avoid_highways": self.avoid_highways,
+            "share_deltas": self.share_deltas or None, "population_delta": self.population_delta,
         }
         return [k for k, v in names.items() if v is not None]
 
@@ -178,6 +234,17 @@ def _round_to(value: float, step: int) -> int:
 
 
 def _population(text: str, ext: Extraction) -> None:
+    for pattern in _POP_REL:  # "add 10k people", "increase population by 20%" change the current value
+        m = pattern.search(text)
+        if m:
+            mult_text = (m.group("mult") or "").lower()
+            sign = -1.0 if m.group("dir").lower() in _NEGATIVE_DIRS else 1.0
+            num = _to_number(m.group("num"))
+            if mult_text in ("%", "percent", "per cent", "per  cent") or mult_text.startswith("per"):
+                ext.population_delta = ("pct", sign * num)
+            else:
+                ext.population_delta = ("abs", sign * num * _MULTIPLIERS.get(mult_text, 1.0))
+            return
     for pattern in (_POP1, _POP2, _POP3):
         m = pattern.search(text)
         if m:
@@ -259,9 +326,45 @@ def _floors(text: str, ext: Extraction) -> None:
     if m:
         ext.floors, ext.floors_label = int(m.group("n")), None
         return
+    m = _HEIGHT_M.search(text)  # "30 m tall buildings" -> storeys at the 3D floor height
+    if m:
+        ext.floors, ext.floors_label = max(1, round(float(m.group("m")) / FLOOR_HEIGHT_M)), f"{m.group('m')} m"
+        return
     hits = [(h.start(), floors, label) for floors, label, p in _HEIGHT_WORDS if (h := p.search(text))]
     if hits:
         _, ext.floors, ext.floors_label = min(hits)
+
+
+def _civic(text: str, ext: Extraction) -> None:
+    for key, pattern in _CIVIC.items():
+        m = pattern.search(text)
+        if not m:
+            continue
+        n = m.group("n")
+        count = int(n) if n and n.isdigit() else _NUMWORDS.get((n or "").lower(), 1)
+        window = text[max(0, m.start() - 30): m.end()]
+        relative = bool(_RELATIVE_CUE.search(window))
+        ext.civic[key] = (int(_clamp(count, *CIVIC_RANGE)), relative)
+
+
+def _flags(text: str, ext: Extraction) -> None:
+    m = _GYM.search(text)
+    if m:
+        ext.gym_parks = not _GYM_NEG.search(text[max(0, m.start() - 24): m.start()])
+    if _AVOID_OFF.search(text):
+        ext.avoid_highways = False
+    elif _AVOID_ON.search(text):
+        ext.avoid_highways = True
+
+
+def _relative_shares(text: str, ext: Extraction) -> None:
+    for pattern in (_SHARE_REL, _SHARE_REL2):
+        for m in pattern.finditer(text):
+            key = next(k for k in SHARE_KEYS if m.group(k))
+            sign = -1.0 if m.group("dir").lower() in _NEGATIVE_DIRS | {"less", "fewer"} else 1.0
+            ext.share_deltas.setdefault(key, sign * _clamp(_to_number(m.group("num")), 0, 100))
+    for key in ext.shares:  # an explicit "parks to 30%" beats a relative "parks by 10%"
+        ext.share_deltas.pop(key, None)
 
 
 def _season(text: str, ext: Extraction) -> None:
@@ -282,6 +385,9 @@ def extract_with_rules(prompt_text: str) -> Extraction:
     ext = Extraction()
     _population(text, ext)
     _shares(text, ext)
+    _relative_shares(text, ext)
+    _civic(text, ext)
+    _flags(text, ext)
     _geometry(text, ext)
     _floors(text, ext)
     _season(text, ext)
@@ -347,6 +453,10 @@ def normalize_targets(current_targets: dict | None) -> dict:
     for key in ("target_population", "road_spacing_m", "road_angle_deg", "residential_floors", "commercial_floors",
                 *SHARE_KEYS):
         out[key] = _coerce(src.get(key), DEFAULTS[key])
+    for key in CIVIC_KEYS:
+        out[key] = int(_clamp(_coerce(src.get(key), 0), *CIVIC_RANGE))
+    for key in ("gym_parks", "avoid_highways"):
+        out[key] = bool(src[key]) if isinstance(src.get(key), (bool, int)) and key in src else DEFAULTS[key]
     out["road_pattern"] = src.get("road_pattern") if src.get("road_pattern") in PATTERNS else DEFAULTS["road_pattern"]
     out["season"] = src.get("season") if src.get("season") in SEASONS else DEFAULTS["season"]
     return out
@@ -362,15 +472,24 @@ def apply_extraction(current_targets: dict | None, ext: Extraction) -> tuple[dic
     new = dict(cur)
     changes: list[str] = []
 
+    if ext.population is None and ext.population_delta is not None:
+        kind, amount = ext.population_delta
+        base = cur["target_population"]
+        raw = base * (1 + amount / 100.0) if kind == "pct" else base + amount
+        ext.population = int(_clamp(round(raw), *POPULATION_RANGE))
     if ext.population is not None:
         new["target_population"] = ext.population
         if ext.population != cur["target_population"]:
             note = f" ({ext.clamp_notes['population']})" if "population" in ext.clamp_notes else ""
             changes.append(f"Set target population to {ext.population:,}{note}{_ai(ext, 'population')}")
 
-    if ext.shares:
-        shares, notes = rebalance_shares({k: cur[k] for k in SHARE_KEYS}, ext.shares)
-        explicit = [k for k in SHARE_KEYS if k in ext.shares]
+    wanted = dict(ext.shares)
+    for key, delta in ext.share_deltas.items():  # "increase parks by 10%": ten points on top of the current share
+        if key not in wanted:
+            wanted[key] = _clamp(cur[key] + delta, 0, 100)
+    if wanted:
+        shares, notes = rebalance_shares({k: cur[k] for k in SHARE_KEYS}, wanted)
+        explicit = [k for k in SHARE_KEYS if k in wanted]
         for k in SHARE_KEYS:
             new[k] = shares[k]
             if shares[k] == cur[k]:
@@ -382,6 +501,27 @@ def apply_extraction(current_targets: dict | None, ext: Extraction) -> tuple[dic
             else:
                 changes.append(f"Re-balanced {SHARE_LABELS[k]} to {shares[k]}% so shares total 100%")
         changes.extend(notes)
+
+    if ext.civic:
+        from core.parcels import civic_requirements
+
+        required = civic_requirements(new["target_population"])
+        by_key = {"hospitals": "hospital", "police": "police", "schools": "school"}
+        for key, (count, relative) in ext.civic.items():
+            have = cur[key] if cur[key] > 0 else required[by_key[key]]
+            value = int(_clamp(have + count if relative else count, *CIVIC_RANGE))
+            new[key] = value
+            if value != cur[key]:
+                verb = f"Added {count} (now {value})" if relative else f"Set to {value}"
+                changes.append(f"{verb}: {CIVIC_NAMES[key]}{_ai(ext, 'civic')}")
+    if ext.gym_parks is not None:
+        new["gym_parks"] = ext.gym_parks
+        if ext.gym_parks != cur["gym_parks"]:
+            changes.append(f"{'Enabled' if ext.gym_parks else 'Disabled'} gym and sports courts in parks{_ai(ext, 'gym_parks')}")
+    if ext.avoid_highways is not None:
+        new["avoid_highways"] = ext.avoid_highways
+        if ext.avoid_highways != cur["avoid_highways"]:
+            changes.append(f"{'Protecting' if ext.avoid_highways else 'Ignoring'} existing highways and rivers{_ai(ext, 'avoid_highways')}")
 
     if ext.pattern is not None:
         new["road_pattern"] = ext.pattern
@@ -421,15 +561,23 @@ def apply_extraction(current_targets: dict | None, ext: Extraction) -> tuple[dic
 
 DEFAULT_LLM_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_LLM_MODEL = "gpt-4o-mini"
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_MODEL = "gemini-2.0-flash"
+PROVIDERS = ("openai", "gemini")
 
 _SYSTEM_PROMPT = (
-    "You extract urban-planning settings from one short user request. Reply with ONLY a JSON object with "
-    "exactly these keys, using null for anything the request does not state: "
-    '"target_population" (integer people), "residential_pct", "commercial_pct", "park_pct", "roads_pct" '
-    "(numbers 0-100, only if a percentage is stated), "
+    "You extract urban-planning settings from one short user request. You are also given the CURRENT settings as JSON; "
+    "the request may be a follow-up that changes only some of them. Reply with ONLY a JSON object with exactly these "
+    "keys, using null for anything the request does not change or state: "
+    '"target_population" (integer people, the final value), "residential_pct", "commercial_pct", "park_pct", '
+    '"roads_pct" (final percentages 0-100, only if the request changes a share), '
     '"road_pattern" ("orthogonal_grid" or "offset_grid"), "road_angle_deg" (0-180), "road_spacing_m" (40-300), '
     '"floors" (integer storeys: high-rise 8, mid-rise 4, low-rise or villas 2), '
-    '"season" ("monsoon", "summer", "winter" or "all"). Do not invent values and do not add commentary.'
+    '"season" ("monsoon", "summer", "winter" or "all"), '
+    '"hospitals", "police_stations", "schools" (integer FINAL totals wanted, counting what the current settings '
+    'already have; 0 or null when not mentioned), "gym_parks" (true/false), '
+    '"avoid_highways" (true to keep existing highways and rivers clear, false to ignore them). '
+    "Do not invent values and do not add commentary."
 )
 
 
@@ -439,9 +587,22 @@ class LLMConfig:
     base_url: str = DEFAULT_LLM_BASE_URL
     model: str = DEFAULT_LLM_MODEL
     timeout_s: float = 15.0
+    provider: str = "openai"  # "openai" (any OpenAI-compatible service) or "gemini"
 
     def __repr__(self) -> str:  # never print the key
-        return f"LLMConfig(base_url={self.base_url!r}, model={self.model!r})"
+        return f"LLMConfig(provider={self.provider!r}, base_url={self.base_url!r}, model={self.model!r})"
+
+
+def config_for_key(api_key: str, base_url: str | None = None, model: str | None = None,
+                   provider: str | None = None) -> LLMConfig:
+    """LLMConfig for a key; Google keys (``AIza...``) or ``provider="gemini"`` select Gemini."""
+    gemini = (provider or ("gemini" if api_key.startswith("AIza") else "openai")) == "gemini"
+    return LLMConfig(
+        api_key=api_key,
+        base_url=base_url or (GEMINI_BASE_URL if gemini else DEFAULT_LLM_BASE_URL),
+        model=model or (GEMINI_MODEL if gemini else DEFAULT_LLM_MODEL),
+        provider="gemini" if gemini else "openai",
+    )
 
 
 Transport = Callable[[LLMConfig, str, str], str]
@@ -454,24 +615,38 @@ def _check_base_url(url: str) -> None:
         raise ValueError("LLM base URL must use https")
 
 
-def _http_transport(config: LLMConfig, system_prompt: str, user_text: str) -> str:
-    _check_base_url(config.base_url)
-    body = json.dumps(
-        {
-            "model": config.model,
-            "temperature": 0,
-            "max_tokens": 300,
-            "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_text}],
-        }
-    ).encode("utf-8")
+def _post_json(url: str, headers: dict, body: dict, timeout_s: float) -> dict:
     request = urllib.request.Request(
-        config.base_url.rstrip("/") + "/chat/completions",
-        data=body,
-        method="POST",
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {config.api_key}"},
+        url, data=json.dumps(body).encode("utf-8"), method="POST",
+        headers={"Content-Type": "application/json", **headers},
     )
-    with urllib.request.urlopen(request, timeout=config.timeout_s) as response:  # noqa: S310 (https enforced above)
-        payload = json.loads(response.read(1_000_000))
+    with urllib.request.urlopen(request, timeout=timeout_s) as response:  # noqa: S310 (https enforced by caller)
+        return json.loads(response.read(1_000_000))
+
+
+def _http_transport(config: LLMConfig, system_prompt: str, user_text: str) -> str:
+    """Structured-JSON request to the configured provider; returns the model's text."""
+    _check_base_url(config.base_url)
+    if config.provider == "gemini":
+        body = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+            "generationConfig": {"temperature": 0, "maxOutputTokens": 400, "response_mime_type": "application/json"},
+        }
+        url = f"{config.base_url.rstrip('/')}/models/{config.model}:generateContent"
+        payload = _post_json(url, {"x-goog-api-key": config.api_key}, body, config.timeout_s)  # key in a header, not the URL
+        return payload["candidates"][0]["content"]["parts"][0]["text"]
+    body = {
+        "model": config.model,
+        "temperature": 0,
+        "max_tokens": 400,
+        "response_format": {"type": "json_object"},
+        "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_text}],
+    }
+    payload = _post_json(
+        config.base_url.rstrip("/") + "/chat/completions", {"Authorization": f"Bearer {config.api_key}"}, body,
+        config.timeout_s,
+    )
     return payload["choices"][0]["message"]["content"]
 
 
@@ -502,6 +677,12 @@ def sanitize_llm_fields(raw: object) -> Extraction:
         ext.floors = int(_clamp(round(v), 1, RES_FLOORS_RANGE[1]))
     if raw.get("season") in SEASONS:
         ext.season = raw["season"]
+    for key, name in (("hospitals", "hospitals"), ("police_stations", "police"), ("schools", "schools")):
+        if (v := num(key)) is not None and v >= 1:  # the model gives final totals: absolute, not relative
+            ext.civic[name] = (int(_clamp(round(v), *CIVIC_RANGE)), False)
+    for key in ("gym_parks", "avoid_highways"):
+        if isinstance(raw.get(key), bool):
+            setattr(ext, key, raw[key])
     return ext
 
 
@@ -512,28 +693,47 @@ def _json_object(text: str) -> object:
     return json.loads(text[start : end + 1])
 
 
-def extract_with_llm(prompt_text: str, config: LLMConfig, transport: Transport | None = None) -> Extraction:
-    """Ask the model for the settings in a prompt. Raises on any failure."""
-    reply = (transport or _http_transport)(config, _SYSTEM_PROMPT, (prompt_text or "")[:MAX_PROMPT_CHARS])
+def _state_summary(current_targets: dict | None) -> str:
+    """The current sidebar settings as compact JSON, so a follow-up prompt can refer to them."""
+    cur = normalize_targets(current_targets)
+    return json.dumps({k: cur[k] for k in DEFAULTS}, sort_keys=True)
+
+
+def extract_with_llm(
+    prompt_text: str, config: LLMConfig, transport: Transport | None = None, current_targets: dict | None = None
+) -> Extraction:
+    """Ask the model for the settings in a prompt (given the current settings). Raises on any failure."""
+    user = f"CURRENT settings: {_state_summary(current_targets)}\nREQUEST: {(prompt_text or '')[:MAX_PROMPT_CHARS]}"
+    reply = (transport or _http_transport)(config, _SYSTEM_PROMPT, user)
     return sanitize_llm_fields(_json_object(reply))
 
 
 def merge_extractions(rules: Extraction, llm: Extraction) -> Extraction:
     """Rule-based values win; the model only fills what the rules did not find."""
     merged = Extraction(**{k: getattr(rules, k) for k in (
-        "population", "pattern", "angle", "spacing", "floors", "floors_label", "season", "season_note")})
+        "population", "pattern", "angle", "spacing", "floors", "floors_label", "season", "season_note",
+        "gym_parks", "avoid_highways", "population_delta")})
     merged.shares = dict(rules.shares)
+    merged.share_deltas = dict(rules.share_deltas)
+    merged.civic = dict(rules.civic)
     merged.clamp_notes = dict(rules.clamp_notes)
     pairs = [("population", "population"), ("pattern", "pattern"), ("angle", "angle"),
-             ("spacing", "spacing"), ("floors", "floors"), ("season", "season")]
+             ("spacing", "spacing"), ("floors", "floors"), ("season", "season"),
+             ("gym_parks", "gym_parks"), ("avoid_highways", "avoid_highways")]
     for name, attr in pairs:
         if getattr(merged, attr) is None and getattr(llm, attr) is not None:
+            if attr == "population" and merged.population_delta is not None:
+                continue  # the rules read a relative change ("add 10k people"); keep it
             setattr(merged, attr, getattr(llm, attr))
             merged.llm_fields.add(name)
     for key, value in llm.shares.items():
-        if key not in merged.shares:
+        if key not in merged.shares and key not in merged.share_deltas:
             merged.shares[key] = value
             merged.llm_fields.add("shares")
+    for key, value in llm.civic.items():
+        if key not in merged.civic:
+            merged.civic[key] = value
+            merged.llm_fields.add("civic")
     return merged
 
 
@@ -560,10 +760,10 @@ def parse_planning_prompt_ex(
     text = prompt_text if isinstance(prompt_text, str) else ""
     ext = extract_with_rules(text)
     llm_used, llm_error = False, None
-    config = llm_config or (LLMConfig(api_key=api_key) if api_key and api_key.strip() else None)
+    config = llm_config or (config_for_key(api_key.strip()) if api_key and api_key.strip() else None)
     if config is not None and text.strip():
         try:
-            ext = merge_extractions(ext, extract_with_llm(text, config, llm_transport))
+            ext = merge_extractions(ext, extract_with_llm(text, config, llm_transport, current_targets))
             llm_used = True
         except urllib.error.HTTPError as exc:
             llm_error = f"AI parsing unavailable (HTTP {exc.code}); used the built-in parser."

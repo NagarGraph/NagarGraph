@@ -40,6 +40,15 @@ class BaseTargets:
     target_population: int
     assumptions: BuildingAssumptions = field(default_factory=BuildingAssumptions)
     seed: int = 42
+    hospitals: int = 0  # requested civic counts; 0 = automatic by population
+    police: int = 0
+    schools: int = 0
+    gym_parks: bool = True
+
+
+def _civic_counts(inputs: dict) -> dict[str, int]:
+    return {"hospital": int(inputs.get("civic_hospitals", 0)), "police": int(inputs.get("civic_police", 0)),
+            "school": int(inputs.get("civic_schools", 0))}
 
 
 @dataclass
@@ -101,9 +110,12 @@ def flatten_metrics(m: ScenarioMetrics, households: int, residential_floor_area_
     return out
 
 
-def flatten_civic(parcels: gpd.GeoDataFrame, amenities: gpd.GeoDataFrame | None, target_population: float) -> dict:
+def flatten_civic(
+    parcels: gpd.GeoDataFrame, amenities: gpd.GeoDataFrame | None, target_population: float,
+    civic_counts: dict[str, int] | None = None,
+) -> dict:
     """Facility counts (and how many are required) plus the park gym area."""
-    c = civic_summary(parcels, target_population)
+    c = civic_summary(parcels, target_population, civic_counts)
     out: dict = {}
     for t, key in (("hospital", "hospitals"), ("police", "police"), ("school", "schools")):
         out[f"civic_{key}"] = c["present"][t]
@@ -133,6 +145,8 @@ def derive_inputs(base: BaseTargets) -> list[tuple[str, str, dict]]:
         park_pct=base.park_pct,
         target_population=int(base.target_population),
         seed=base.seed,
+        civic_hospitals=int(base.hospitals), civic_police=int(base.police), civic_schools=int(base.schools),
+        gym_parks=bool(base.gym_parks),
     )
     a = dict(common, pattern=base.pattern, spacing_m=base.spacing_m, angle_deg=base.angle_deg)
     b = dict(
@@ -173,22 +187,22 @@ def run_scenario(
     parcels = generate_parcels(
         site_gdf, nobuild_gdf, roads,
         inputs["residential_pct"], inputs["commercial_pct"], inputs["park_pct"],
-        target_population=inputs["target_population"],
+        target_population=inputs["target_population"], civic_counts=_civic_counts(inputs),
     )
-    amenities = generate_park_amenities(parcels)
+    amenities = generate_park_amenities(parcels) if inputs.get("gym_parks", True) else generate_park_amenities(None)
     buildings = generate_buildings(parcels, assumptions)
     capacity = estimate_capacity(buildings, assumptions)
     metrics = evaluate_scenario(
         site_gdf, nobuild_gdf, roads, parcels, buildings,
         {"residential": inputs["residential_pct"], "commercial": inputs["commercial_pct"], "park": inputs["park_pct"]},
-        inputs["target_population"], capacity, assumptions,
+        inputs["target_population"], capacity, assumptions, civic_counts=_civic_counts(inputs),
     )
     seasonal = evaluate_all_seasons(
         site_gdf, nobuild_gdf, roads, parcels, buildings, road_spacing_m=inputs["spacing_m"]
     )
     flat = flatten_metrics(metrics, capacity.households, capacity.residential_floor_area_m2)
     flat.update(flatten_seasonal(seasonal))
-    flat.update(flatten_civic(parcels, amenities, inputs["target_population"]))
+    flat.update(flatten_civic(parcels, amenities, inputs["target_population"], _civic_counts(inputs)))
     return Scenario(
         scenario_id=scenario_id,
         name=name,

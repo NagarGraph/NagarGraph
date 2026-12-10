@@ -30,9 +30,10 @@ from core.climate import (
     WATER_BUFFER_M,
     evaluate_all_seasons,
 )
+from core.env_api import fetch_climate, fetch_terrain, season_context
 from core.metrics import evaluate_scenario
 from core.osm_context import fetch_osm_no_build, merge_osm_into_analysis
-from core.prompt_parser import LLMConfig, parse_planning_prompt_ex
+from core.prompt_parser import config_for_key, parse_planning_prompt_ex
 from core.parcels import (
     FACILITY_LABELS,
     FACILITY_TYPES,
@@ -225,6 +226,8 @@ _WIDGETS = {
     "park_pct": "w_green", "roads_pct": "w_roads_pct", "road_pattern": "w_road_pattern",
     "road_spacing_m": "w_road_spacing", "road_angle_deg": "w_road_angle",
     "residential_floors": "w_res_floors", "commercial_floors": "w_com_floors",
+    "hospitals": "w_civic_hospitals", "police": "w_civic_police", "schools": "w_civic_schools",
+    "gym_parks": "w_gym_parks", "avoid_highways": "w_osm_auto",
 }
 
 
@@ -237,19 +240,32 @@ def _current_targets() -> dict:
 
 
 def _llm_config():
-    """Optional AI parsing: the sidebar key wins over st.secrets; both blank means built-in parser only."""
+    """Optional AI parsing. The sidebar key wins; otherwise GEMINI_API_KEY, OPENAI_API_KEY or llm_api_key in st.secrets.
+
+    Gemini keys use Google's structured-JSON endpoint, anything else an OpenAI-compatible one. With no key the
+    built-in parser alone is used.
+    """
     key = (st.session_state.get("llm_api_key_input") or "").strip()
-    base_url = model = None
+    if key:
+        try:
+            secrets = st.secrets
+            return config_for_key(key, secrets.get("llm_base_url"), secrets.get("llm_model")) if not key.startswith("AIza") \
+                else config_for_key(key, model=secrets.get("GEMINI_MODEL"))
+        except Exception:  # no secrets file configured
+            return config_for_key(key)
     try:
         secrets = st.secrets
-        key = key or str(secrets.get("llm_api_key", "")).strip()
-        base_url, model = secrets.get("llm_base_url"), secrets.get("llm_model")
+        if str(secrets.get("GEMINI_API_KEY", "")).strip():
+            return config_for_key(str(secrets["GEMINI_API_KEY"]).strip(), model=secrets.get("GEMINI_MODEL"), provider="gemini")
+        if str(secrets.get("OPENAI_API_KEY", "")).strip():
+            return config_for_key(str(secrets["OPENAI_API_KEY"]).strip(), secrets.get("llm_base_url"),
+                                  secrets.get("llm_model"), provider="openai")
+        legacy = str(secrets.get("llm_api_key", "")).strip()
+        if legacy:
+            return config_for_key(legacy, secrets.get("llm_base_url"), secrets.get("llm_model"))
     except Exception:  # no secrets file configured
         pass
-    if not key:
-        return None
-    extra = {k: v for k, v in (("base_url", base_url), ("model", model)) if v}
-    return LLMConfig(api_key=key, **extra)
+    return None
 
 
 def apply_prompt(text=None):
@@ -260,7 +276,7 @@ def apply_prompt(text=None):
     result = parse_planning_prompt_ex(ss.get("prompt_text", ""), _current_targets(), llm_config=_llm_config())
     for name, widget in _WIDGETS.items():
         ss[widget] = result.targets[name]
-    ss["w_season"] = SEASON_LABELS[result.targets["season"]]
+    ss["w_season"] = SEASON_LABELS[result.targets["season"]]  # (follow-ups start from the current widget values)
     ss["prompt_feedback"] = {"changes": result.changes, "recognized": result.recognized, "llm_used": result.llm_used,
                              "llm_error": result.llm_error, "toast": True}
 
@@ -339,12 +355,25 @@ target_population = st.sidebar.number_input(
     key="w_target_population",
 )
 
+st.sidebar.header("Civic facilities & parks")
+st.sidebar.caption("Counts of 0 are automatic: 1 hospital per 25,000, 1 police station per 30,000 and 1 school per 12,000 people.")
+civic_hospitals = st.sidebar.number_input("Hospitals / health centers", 0, 50, 0, key="w_civic_hospitals")
+civic_police = st.sidebar.number_input("Police / emergency stations", 0, 50, 0, key="w_civic_police")
+civic_schools = st.sidebar.number_input("Public schools", 0, 50, 0, key="w_civic_schools")
+gym_parks = st.sidebar.checkbox("Gym & sports courts in larger parks", value=True, key="w_gym_parks")
+civic_counts = {"hospital": int(civic_hospitals), "police": int(civic_police), "school": int(civic_schools)}
+
 st.sidebar.header("Weather / Season")
 season_label = st.sidebar.selectbox("Weather / Season Condition", list(SEASON_LABELS.values()), key="w_season")
 season = next(key for key, label in SEASON_LABELS.items() if label == season_label)
 st.sidebar.caption("Seasonal indices are conceptual heuristics. Wind is not modelled.")
 
 st.sidebar.header("Existing infrastructure")
+use_env = st.sidebar.checkbox(
+    "Show live terrain & local climate (Open-Meteo)", value=True, key="w_env_api",
+    help="Looks up elevation on a 5 x 5 grid over the site and recent local temperature and rain. Context only: "
+         "it does not change the layout. Needs an internet connection.",
+)
 osm_auto = st.sidebar.checkbox(
     "Auto-protect existing highways & rivers (OSM)", value=True, key="w_osm_auto",
     help="Looks up major roads, railways, rivers and lakes inside the site on OpenStreetMap and keeps "
@@ -359,11 +388,14 @@ household_size = st.sidebar.slider("Household size (persons)", 2.0, 7.0, 4.0, st
 
 st.sidebar.header("Prompt parsing")
 with st.sidebar.expander("AI-assisted parsing (optional)"):
-    st.text_input("API key", type="password", key="llm_api_key_input",
-                  help="Optional. Leave blank to use the built-in parser only. You can also set llm_api_key in st.secrets.")
+    st.text_input("Gemini or OpenAI API key", type="password", key="llm_api_key_input",
+                  help="Optional. Leave blank to use the built-in parser only. You can also set GEMINI_API_KEY or "
+                       "OPENAI_API_KEY in st.secrets.")
     st.caption(
-        "With a key, only your prompt text (never the site or results) is sent to an OpenAI-compatible service "
-        "(set llm_base_url and llm_model in st.secrets to change it). Without a key everything stays on this machine."
+        "With a key, only your prompt text and the current numeric settings (never the site or results) are sent: to "
+        "Google Gemini for keys starting with AIza, otherwise to an OpenAI-compatible service (set llm_base_url and "
+        "llm_model in st.secrets to change it). If the service fails, the built-in parser answers instead. "
+        "Without a key everything stays on this machine."
     )
 
 assumptions = BuildingAssumptions(
@@ -382,15 +414,29 @@ def cached_osm_no_build(site_wkt: str):
     return fetch_osm_no_build(site)
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_terrain(site_wkt: str):
+    """Terrain summary keyed by the site geometry, so slider changes never re-query the network."""
+    from shapely import wkt
+
+    return fetch_terrain(gpd.GeoDataFrame(geometry=[wkt.loads(site_wkt)], crs=4326))
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_climate(lat: float, lon: float):
+    return fetch_climate(round(lat, 3), round(lon, 3))
+
+
 @st.cache_data(show_spinner=False)
-def cached_suite(site_json, nobuild_json, base_args, assumption_args):
+def cached_suite(site_json, nobuild_json, base_args, assumption_args, civic_args=(0, 0, 0, True)):
     site = gpd.GeoDataFrame.from_features(json.loads(site_json)["features"], crs=4326)
     nobuild = (
         gpd.GeoDataFrame.from_features(json.loads(nobuild_json)["features"], crs=4326)
         if nobuild_json
         else None
     )
-    base = BaseTargets(*base_args, assumptions=BuildingAssumptions(*assumption_args))
+    base = BaseTargets(*base_args, assumptions=BuildingAssumptions(*assumption_args),
+                       hospitals=civic_args[0], police=civic_args[1], schools=civic_args[2], gym_parks=civic_args[3])
     return generate_scenario_suite(site, nobuild, base)
 
 
@@ -529,6 +575,8 @@ def render_seasonal_panel(results, season):
         r = results[name]
         m = r.metrics
         st.subheader(f"{SEASON_ICONS[name]} {r.title}")
+        if climate_ctx.get(name):
+            st.caption(f"{climate_ctx[name]} (Open-Meteo; real weather beside the conceptual score below)")
         if name == "monsoon":
             c = st.columns(4)
             c[0].metric("Impervious surface ratio", f"{m['impervious_ratio_pct']:.2f}%",
@@ -651,9 +699,25 @@ def render_assumptions_panel():
         )
 
 
+def render_env_context():
+    """Real terrain (elevation, slope) and a note when it is unavailable; the flat-ground model is unchanged."""
+    if terrain is None:
+        return
+    st.subheader("Terrain context (Open-Meteo)")
+    if terrain.source == "default":
+        st.info(terrain.note + " Layouts always assume flat ground.")
+        return
+    t1, t2, t3 = st.columns(3)
+    t1.metric("Elevation range", f"{terrain.range_m:,.0f} m", help=f"{terrain.min_m:,.0f} to {terrain.max_m:,.0f} m above sea level")
+    t2.metric("Average slope", f"{terrain.avg_slope_pct:.1f}%", help="From a 5 x 5 elevation grid over the site's bounding box.")
+    t3.metric("Terrain class", terrain.classification.capitalize())
+    (st.warning if terrain.classification == "hilly" else st.caption)(terrain.description)
+
+
 def render_comparison(analysis, site_gdf, nobuild_gdf):
     st.warning(f"**Conceptual and non-regulatory.** {CONCEPTUAL_DISCLAIMER}", icon="⚠️")
     st.header("Scenario Comparison")
+    render_env_context()
     st.caption(
         "A uses your sidebar settings. B rotates the grid by +30° and tightens spacing by 20%. "
         "C switches to the offset grid, widens spacing by 15% and adds 5 points to park "
@@ -673,6 +737,7 @@ def render_comparison(analysis, site_gdf, nobuild_gdf):
             suite = cached_suite(
                 site_gdf.to_json(), nobuild_gdf.to_json() if len(nobuild_gdf) else None,
                 base_args, assumption_args,
+                (int(civic_hospitals), int(civic_police), int(civic_schools), bool(gym_parks)),
             )
     except Exception as exc:  # shown as guidance, not a stack trace
         st.error(
@@ -725,6 +790,9 @@ def render_comparison(analysis, site_gdf, nobuild_gdf):
     # -- seasonal alerts
     st.subheader(f"Seasonal alerts: {SEASON_LABELS[season]}")
     st.caption(CLIMATE_DISCLAIMER)
+    for name in SEASONS if season == "all" else (season,):
+        if climate_ctx.get(name):
+            st.caption(f"{SEASON_ICONS[name]} {climate_ctx[name]}")
     shown_alerts = 0
     for s in suite:
         for name in SEASONS if season == "all" else (season,):
@@ -862,6 +930,13 @@ if osm_auto:
     else:
         analysis = merge_osm_into_analysis(analysis, auto_gdf)  # engine sees manual + auto zones
 nobuild_gdf = gpd.GeoDataFrame(geometry=analysis.no_build, crs=4326)
+terrain, climate_ctx = None, {}
+if use_env:
+    with st.spinner("Looking up terrain and local climate (Open-Meteo)..."):
+        terrain = cached_terrain(manual_analysis.site.wkt)
+        _c = manual_analysis.site.centroid
+        _climate = cached_climate(_c.y, _c.x)
+    climate_ctx = season_context(_climate)
 if mode == "Scenario comparison":
     if not shares_ok:
         st.warning("Land-use shares must sum to 100% before scenarios are generated.")
@@ -878,15 +953,16 @@ try:
     if shares_ok:
         with st.spinner("Generating parcels, buildings and metrics..."):
             parcels = generate_parcels(
-                site_gdf, nobuild_gdf, roads, residential, commercial, green, target_population=int(target_population)
+                site_gdf, nobuild_gdf, roads, residential, commercial, green, target_population=int(target_population),
+                civic_counts=civic_counts,
             )
-            amenities = generate_park_amenities(parcels)
+            amenities = generate_park_amenities(parcels if gym_parks else None)
             buildings = generate_buildings(parcels, assumptions)
             capacity = estimate_capacity(buildings, assumptions)
             metrics = evaluate_scenario(
                 site_gdf, nobuild_gdf, roads, parcels, buildings,
                 {"residential": residential, "commercial": commercial, "park": green},
-                int(target_population), capacity, assumptions,
+                int(target_population), capacity, assumptions, civic_counts=civic_counts,
             )
             seasonal = evaluate_all_seasons(
                 site_gdf, nobuild_gdf, roads, parcels, buildings, road_spacing_m=road_spacing
@@ -922,6 +998,8 @@ st.caption(
     f"Area computed in EPSG:{analysis.utm_epsg}. "
     f"Roads: {road_pattern}, {road_spacing} m spacing at {road_angle}°."
 )
+
+render_env_context()
 
 render_map_view("single", site_gdf, nobuild_gdf, analysis, roads, parcels, buildings, season=season, amenities=amenities)
 
@@ -971,7 +1049,7 @@ if metrics is not None:
     r5.metric("Dead-end ratio", f"{rc.dead_end_ratio:.1%}", help="Degree-1 nodes / all nodes")
 
     st.subheader("Civic facilities & park amenities")
-    civic = civic_summary(parcels, int(target_population))
+    civic = civic_summary(parcels, int(target_population), civic_counts)
     f1, f2, f3, f4 = st.columns(4)
     for col, t, label in zip((f1, f2, f3), FACILITY_TYPES, ("Hospitals / Health Centers", "Police Stations", "Public Schools")):
         col.metric(label, civic["present"][t], help=f"Required: {civic['required'][t]} ({FACILITY_LABELS[t]}, "
