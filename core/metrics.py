@@ -15,7 +15,14 @@ from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
 from core.buildings import BuildingAssumptions, CapacityEstimate
-from core.parcels import DEFAULT_HALF_WIDTHS_M, LAND_USES, road_right_of_way
+from core.parcels import (
+    DEFAULT_HALF_WIDTHS_M,
+    FACILITY_LABELS,
+    FACILITY_TYPES,
+    LAND_USES,
+    civic_summary,
+    road_right_of_way,
+)
 from core.roads import _as_wgs84, estimate_utm_crs
 
 DEVIATION_WARN_PP = 5.0  # warn when a land-use share is further than this from target
@@ -101,7 +108,8 @@ def compute_landuse_deviation(
     areas = {u: 0.0 for u in LAND_USES}
     if pm is not None:
         for use, geom in zip(pm["land_use"], pm.geometry):
-            areas[use] += geom.area
+            if use in areas:  # civic parcels are a fixed overlay and stay out of the share targets
+                areas[use] += geom.area
     total = sum(areas.values())
     out = []
     for use in LAND_USES:
@@ -219,6 +227,13 @@ def evaluate_scenario(
             warnings.append(
                 f"{d.land_use.capitalize()} share is {d.deviation_pp:.2f} percentage points "
                 f"off target (actual {d.actual_pct:.2f}% vs target {d.target_pct:.2f}%)."
+            )
+    civic = civic_summary(parcels_gdf, target_population)
+    for t in FACILITY_TYPES:
+        if civic["present"][t] < civic["required"][t]:
+            warnings.append(
+                f"Civic shortfall: {civic['present'][t]} of {civic['required'][t]} required "
+                f"{FACILITY_LABELS[t]} facilities fit on the available parcels."
             )
     if target_population > bound:
         warnings.append(

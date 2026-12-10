@@ -54,8 +54,9 @@ def test_deck_has_expected_layers_in_draw_order(world):
     assert isinstance(deck, pdk.Deck)
     assert all(isinstance(layer, pdk.Layer) for layer in deck.layers)
     ids = [layer.id for layer in deck.layers]
-    assert ids == ["site-boundary", "parcels-ground", "parks", "no-build", "no-build-border", "roads",
-                   "road-centerlines", "tree-trunks", "tree-canopies", "buildings"]
+    assert ids == ["site-boundary", "parcels-ground", "parks", "park-paths", "park-gym", "park-gym-lines",
+                   "no-build", "no-build-border", "roads", "road-centerlines", "tree-trunks", "tree-canopies",
+                   "civic-buildings", "buildings"]
     assert ids[-1] == "buildings"  # extruded buildings are drawn last, on top
     json.loads(deck.to_json())  # the whole deck serialises
 
@@ -67,7 +68,8 @@ def test_buildings_are_extruded_with_correct_elevation_and_colour(world):
     assert layer.wireframe is True
     assert layer.material  # lighting enabled
     assert layer.get_elevation == "@@=elevation"
-    assert len(layer.data) >= len(s.buildings) > 0
+    plain = s.buildings[s.buildings.land_use != "civic"]  # civic buildings have their own layer
+    assert len(layer.data) >= len(plain) > 0
     assert BUILDING_COLORS["residential"] == RESIDENTIAL_COLOR
     assert BUILDING_COLORS["commercial"] == COMMERCIAL_COLOR
     uses = set()
@@ -76,7 +78,7 @@ def test_buildings_are_extruded_with_correct_elevation_and_colour(world):
         assert rec["fill_color"] == BUILDING_COLORS[rec["land_use"]]
         uses.add(rec["land_use"])
     assert uses == {"residential", "commercial"}
-    expected = sorted(round(f * 3.2, 4) for f in s.buildings["floors"])
+    expected = sorted(round(f * 3.2, 4) for f in plain["floors"])
     assert sorted(round(r["elevation"], 4) for r in layer.data) == expected
 
 
@@ -355,9 +357,72 @@ def test_unit_strings_reach_the_browser_as_literals_not_expressions(world):
     site, nobuild, s = world
     spec = json.loads(create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings).to_json())
     units = {layer["id"]: layer["widthUnits"] for layer in spec["layers"] if "widthUnits" in layer}
-    assert units == {"no-build-border": "pixels", "roads": "meters", "road-centerlines": "meters"}
+    assert units == {"no-build-border": "pixels", "roads": "meters", "road-centerlines": "meters",
+                     "park-paths": "meters", "park-gym-lines": "meters"}
     for layer in spec["layers"]:  # no accessor may point at a bare unit word or a colour name
         for key, value in layer.items():
             if isinstance(value, str) and value.startswith("@@="):
-                assert value[3:] in {"polygon", "path", "fill_color", "elevation", "width", "color", "position", "height"}, (
+                assert value[3:] in {"polygon", "path", "fill_color", "line_color", "elevation", "width", "color", "position", "height"}, (
                     layer["id"], key, value)
+
+
+# ---- civic buildings and park amenities ------------------------------------------------------------
+
+
+def test_civic_buildings_have_distinct_colours_and_facility_tooltips(world):
+    from core.view3d import CIVIC_COLORS
+
+    site, nobuild, s = world
+    layers = layers_by_id(create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings))
+    civic = layers["civic-buildings"]
+    assert civic.extruded is True and civic.get_line_color == "@@=line_color"
+    assert len(civic.data) == int((s.buildings.land_use == "civic").sum()) > 0
+    assert CIVIC_COLORS["hospital"] == ([200, 16, 46, 255], [255, 255, 255, 255])  # crimson / white
+    assert CIVIC_COLORS["police"] == ([20, 40, 110, 255], [212, 175, 55, 255])  # navy / gold
+    assert CIVIC_COLORS["school"][0] == [13, 148, 136, 255]  # teal
+    assert {r["facility_type"] for r in civic.data} == {"hospital", "police", "school"}
+    for r in civic.data:
+        assert r["fill_color"] == CIVIC_COLORS[r["facility_type"]][0]
+        assert r["line_color"] == CIVIC_COLORS[r["facility_type"]][1]
+        assert r["elevation"] == pytest.approx(r["floors"] * 3.2)
+    names = set(s.buildings.loc[s.buildings.land_use == "civic", "facility_name"])
+    assert {r["tooltip"].split(",")[0] for r in civic.data} == names
+    assert "Hospital" in next(n for n in names if "Hospital" in n)
+    # the regular buildings layer no longer carries civic buildings
+    assert all(r["land_use"] != "civic" for r in layers["buildings"].data)
+
+
+def test_park_amenities_are_raised_pads_paths_and_tree_clusters(world):
+    from core.view3d import GYM_ELEVATION_M, PATH_ELEVATION_M
+
+    site, nobuild, s = world
+    layers = layers_by_id(create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings))
+    assert (GYM_ELEVATION_M, PATH_ELEVATION_M) == (0.8, 0.55)
+    gym = layers["park-gym"]
+    assert gym.extruded is True and {r["elevation"] for r in gym.data} == {0.8}
+    assert all("Gym" in r["tooltip"] for r in gym.data) and len(gym.data) > 0
+    paths = layers["park-paths"]
+    assert len(paths.data) > 0 and {p[2] for r in paths.data for p in r["path"]} == {0.55}
+    assert {r["position"][2] for r in layers["tree-trunks"].data} == {0.5}  # trees stand on the 0.5 m turf
+    assert len(layers["tree-canopies"].data) == len(layers["tree-trunks"].data)
+
+
+def test_cluster_trees_are_added_to_the_canopy_layer(world):
+    from core.parcels import TREE_CLUSTER_SIZE, generate_park_amenities
+    from core.view3d import cluster_tree_positions
+
+    site, _, s = world
+    am = generate_park_amenities(s.parcels)
+    n_clusters = int((am.zone == "tree_cluster").sum())
+    assert n_clusters > 0
+    assert len(cluster_tree_positions(am, site.estimate_utm_crs())) == n_clusters * TREE_CLUSTER_SIZE
+    assert cluster_tree_positions(None, site.estimate_utm_crs()) == []
+
+
+def test_deck_without_amenities_or_civic_still_builds(world):
+    site, nobuild, s = world
+    small_parks = s.parcels[(s.parcels.land_use != "park")]
+    deck = create_3d_deck(site, nobuild, s.roads, small_parks, s.buildings[s.buildings.land_use != "civic"])
+    ids = [layer.id for layer in deck.layers]
+    assert not {"park-gym", "park-paths", "civic-buildings"} & set(ids)
+    json.loads(deck.to_json())

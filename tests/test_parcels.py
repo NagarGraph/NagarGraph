@@ -11,7 +11,12 @@ from core.buildings import (
     generate_buildings,
 )
 from core.parcels import (
+    AMENITY_MIN_PARK_M2,
     DEFAULT_HALF_WIDTHS_M,
+    civic_requirements,
+    civic_summary,
+    generate_park_amenities,
+    gym_area_m2,
     LAND_USES,
     generate_parcels,
     landuse_breakdown,
@@ -125,3 +130,143 @@ def test_assumption_validation():
         BuildingAssumptions(max_coverage=0)
     with pytest.raises(ValueError):
         BuildingAssumptions(residential_floors=0)
+
+
+# ---- civic facilities -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "pop, expected",
+    [
+        (1_000, (1, 1, 1)),  # never fewer than one of each
+        (12_000, (1, 1, 1)),
+        (12_001, (1, 1, 2)),
+        (25_000, (1, 1, 3)),
+        (25_001, (2, 1, 3)),
+        (30_001, (2, 2, 3)),
+        (60_000, (3, 2, 5)),
+        (100_000, (4, 4, 9)),
+    ],
+)
+def test_civic_requirements_scale_with_population(pop, expected):
+    r = civic_requirements(pop)
+    assert (r["hospital"], r["police"], r["school"]) == expected
+
+
+@pytest.fixture(scope="module")
+def civic_world(world):
+    site, nobuild, roads, _ = world
+    return {pop: generate_parcels(site, nobuild, roads, *PCT, target_population=pop) for pop in (5_000, 40_000, 90_000)}
+
+
+def test_civic_counts_meet_the_population_rules(civic_world):
+    for pop, parcels in civic_world.items():
+        s = civic_summary(parcels, pop)
+        assert s["required"] == civic_requirements(pop)
+        assert s["present"] == s["required"], pop
+        civic = parcels[parcels.land_use == "civic"]
+        assert len(civic) == sum(s["present"].values())
+        assert set(civic.facility_type) == {"hospital", "police", "school"}
+        assert civic.facility_name.str.contains("Hospital|Police|School").all()
+        assert civic.facility_name.is_unique
+        assert parcels.loc[parcels.land_use != "civic", "facility_type"].isna().all()
+
+
+def test_civic_parcels_prefer_arterials_and_never_use_parks(world, civic_world):
+    site, _, roads, base = world
+    utm = estimate_utm_crs(site)
+    art = road_right_of_way(roads[roads.road_class == "arterial"].to_crs(utm), DEFAULT_HALF_WIDTHS_M)
+    parcels = civic_world[40_000]
+    civic = parcels[parcels.land_use == "civic"].to_crs(utm)
+    assert all(g.distance(art) <= 0.5 for g in civic.geometry)  # every one touches an arterial
+    # parks are unchanged by the civic step
+    assert (parcels.land_use == "park").sum() == (base.land_use == "park").sum()
+    assert set(base.land_use) <= set(LAND_USES)  # no population given: no civic parcels
+    assert base.facility_type.isna().all()
+
+
+def test_civic_allocation_is_deterministic(world, civic_world):
+    site, nobuild, roads, _ = world
+    again = generate_parcels(site, nobuild, roads, *PCT, target_population=40_000)
+    a, b = civic_world[40_000], again
+    assert list(a.land_use) == list(b.land_use) and list(a.facility_type) == list(b.facility_type)
+
+
+def test_civic_is_capped_so_it_cannot_swallow_the_site(world):
+    site, nobuild, roads, base = world
+    huge = generate_parcels(site, nobuild, roads, *PCT, target_population=5_000_000)
+    non_park = int((base.land_use != "park").sum())
+    assert 3 <= int((huge.land_use == "civic").sum()) <= max(3, int(0.15 * non_park))
+    s = civic_summary(huge, 5_000_000)
+    assert min(s["present"].values()) >= 1  # one of each type survives the cap
+
+
+def test_civic_buildings_carry_facility_metadata_and_stay_out_of_capacity(world, civic_world):
+    parcels = civic_world[40_000]
+    a = BuildingAssumptions()
+    buildings = generate_buildings(parcels, a)
+    civic = buildings[buildings.land_use == "civic"]
+    assert len(civic) > 0 and set(civic.facility_type) == {"hospital", "police", "school"}
+    floors = dict(zip(civic.facility_type, civic.floors))
+    assert floors == {"hospital": 5, "police": 2, "school": 3}
+    assert civic.facility_name.notna().all() and buildings[buildings.land_use != "civic"].facility_type.isna().all()
+    plain = buildings[buildings.land_use != "civic"]
+    assert estimate_capacity(buildings, a).population == estimate_capacity(plain, a).population
+    by_parcel = parcels.set_index("parcel_id")
+    for _, b in civic.iterrows():
+        assert by_parcel.loc[b.parcel_id, "facility_type"] == b.facility_type
+
+
+def test_civic_share_does_not_distort_land_use_targets(world, civic_world):
+    breakdown = landuse_breakdown(civic_world[40_000], *PCT)
+    assert abs(breakdown.share_actual.sum() - 1.0) < 1e-9  # civic excluded from the share total
+    assert list(breakdown.land_use) == list(LAND_USES)
+
+
+# ---- park amenities ---------------------------------------------------------
+
+
+def test_park_amenities_only_for_large_parks(world):
+    site, _, _, parcels = world
+    am = generate_park_amenities(parcels)
+    assert AMENITY_MIN_PARK_M2 == 1500.0
+    assert set(am.zone) == {"gym_court", "path", "tree_cluster"}
+    parks = parcels[parcels.land_use == "park"].set_index("parcel_id")
+    assert set(am.parcel_id) == set(parks.index[parks.area_m2 > 1500])
+    assert 0 < len(set(am.parcel_id)) < len(parks)  # smaller parks stay plain
+    assert am.crs.to_epsg() == 4326
+
+
+def test_park_amenities_sit_inside_their_park_and_do_not_collide(world):
+    site, _, _, parcels = world
+    utm = estimate_utm_crs(site)
+    am = generate_park_amenities(parcels).to_crs(utm)
+    parks = parcels.to_crs(utm).set_index("parcel_id")
+    for pid, group in am.groupby("parcel_id"):
+        park = parks.loc[pid, "geometry"]
+        assert park.buffer(0.01).contains(unary_union(list(group.geometry)))
+        gyms = group[group.zone == "gym_court"]
+        assert len(gyms) == 1 and 60 <= gyms.area_m2.iloc[0] <= 24 * 13 + 1
+        pad = gyms.geometry.iloc[0]
+        assert not group[group.zone == "path"].geometry.intersection(pad).length.gt(1e-6).any()  # paths skirt the pad
+        assert (group[group.zone == "path"].geometry.length >= 1).all()
+        clusters = list(group[group.zone == "tree_cluster"].geometry)
+        assert 1 <= len(clusters) <= 4 and (group[group.zone == "tree_cluster"].tree_count == 5).all()
+        assert all(not c.intersects(pad) for c in clusters)
+        assert all(not a.intersects(b) for i, a in enumerate(clusters) for b in clusters[i + 1:])
+
+
+def test_park_amenities_are_deterministic_and_gym_area_is_summed(world):
+    _, _, _, parcels = world
+    a, b = generate_park_amenities(parcels), generate_park_amenities(parcels)
+    assert a.equals(b)
+    assert gym_area_m2(a) > 0
+    assert gym_area_m2(a) == pytest.approx(a.loc[a.zone == "gym_court", "area_m2"].sum())
+    assert gym_area_m2(None) == 0.0 and gym_area_m2(a.iloc[0:0]) == 0.0
+
+
+def test_park_amenities_empty_inputs(world):
+    _, _, _, parcels = world
+    assert len(generate_park_amenities(None)) == 0
+    assert len(generate_park_amenities(parcels[parcels.land_use != "park"])) == 0
+    assert len(generate_park_amenities(parcels.iloc[0:0])) == 0

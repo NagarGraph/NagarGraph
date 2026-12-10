@@ -33,7 +33,14 @@ from core.climate import (
 from core.metrics import evaluate_scenario
 from core.osm_context import fetch_osm_no_build, merge_osm_into_analysis
 from core.prompt_parser import LLMConfig, parse_planning_prompt_ex
-from core.parcels import generate_parcels
+from core.parcels import (
+    FACILITY_LABELS,
+    FACILITY_TYPES,
+    civic_summary,
+    generate_park_amenities,
+    generate_parcels,
+    gym_area_m2,
+)
 from core.roads import PATTERNS, generate_road_network
 from core.scenarios import (
     BaseTargets,
@@ -48,7 +55,9 @@ from core.scenarios import (
 from core.validation import ValidationError, load_and_analyze
 from core.view3d import (
     AUTO_NOBUILD_FILL_COLOR,
+    CIVIC_COLORS,
     COMMERCIAL_COLOR,
+    GYM_COLOR,
     NOBUILD_LINE_COLOR,
     PARK_COLOR,
     RESIDENTIAL_COLOR,
@@ -63,6 +72,12 @@ USE_STYLE = {
     "residential": ("#f4a261", "Residential"),
     "commercial": ("#9b59b6", "Commercial"),
     "park": ("#52b788", "Park / open space"),
+    "civic": ("#cbd5e1", "Civic facility parcel"),
+}
+CIVIC_STYLE = {  # facility_type -> (fill, edge) for 2D buildings
+    "hospital": ("#c8102e", "#ffffff"),
+    "police": ("#14286e", "#d4af37"),
+    "school": ("#0d9488", "#ccfbf1"),
 }
 LEGEND = [
     ("Site boundary", "#1f4ed8"),
@@ -72,12 +87,17 @@ LEGEND = [
     ("Commercial", USE_STYLE["commercial"][0]),
     ("Park / open space", USE_STYLE["park"][0]),
     ("Buildings", "#6c757d"),
+    ("Hospital / Health Center", CIVIC_STYLE["hospital"][0]),
+    ("Police / Emergency Station", CIVIC_STYLE["police"][0]),
+    ("Public School", CIVIC_STYLE["school"][0]),
+    ("Park gym & sports court", "#2563a8"),
     ("Arterial road", "#222222"),
     ("Secondary road", "#666666"),
 ]
 
 
-def build_map(site_geom, no_build_geoms, roads, parcels, buildings, legend=True, season="all", auto_nobuild=None):
+def build_map(site_geom, no_build_geoms, roads, parcels, buildings, legend=True, season="all", auto_nobuild=None,
+              amenities=None):
     """Folium map with consistent land-use styling, framed on the site (or the layers)."""
     if site_geom is not None:
         minx, miny, maxx, maxy = site_geom.bounds
@@ -119,12 +139,41 @@ def build_map(site_geom, no_build_geoms, roads, parcels, buildings, legend=True,
                         "color": c, "weight": 0.5, "fillColor": c, "fillOpacity": 0.65,
                     },
                 ).add_to(fmap)
+    if amenities is not None and len(amenities):  # park micro-zones: tree clusters, paths, gym pads
+        for zone, style in (
+            ("tree_cluster", {"color": "#14532d", "weight": 0.5, "fillColor": "#15803d", "fillOpacity": 0.7}),
+            ("path", {"color": "#d6be96", "weight": 2, "opacity": 0.95}),
+            ("gym_court", {"color": "#ffffff", "weight": 1, "fillColor": "#2563a8", "fillOpacity": 0.95}),
+        ):
+            subset = amenities[amenities["zone"] == zone]
+            if len(subset):
+                folium.GeoJson(
+                    subset[["zone", "geometry"]].__geo_interface__,
+                    name={"tree_cluster": "Tree clusters", "path": "Walking paths", "gym_court": "Gym & sports court"}[zone],
+                    tooltip={"tree_cluster": "Tree cluster", "path": "Walking path",
+                             "gym_court": "Open-Air Gym & Sports Court"}[zone],
+                    style_function=lambda _, st_=style: st_,
+                ).add_to(fmap)
     if buildings is not None and len(buildings):
-        folium.GeoJson(
-            buildings[["land_use", "floors", "geometry"]].__geo_interface__,
-            name="Buildings",
-            style_function=lambda _: {"color": "#4a4a4a", "weight": 0.5, "fillColor": "#6c757d", "fillOpacity": 0.9},
-        ).add_to(fmap)
+        has_civic = "facility_type" in buildings.columns
+        plain = buildings[buildings["land_use"] != "civic"] if has_civic else buildings
+        if len(plain):
+            folium.GeoJson(
+                plain[["land_use", "floors", "geometry"]].__geo_interface__,
+                name="Buildings",
+                style_function=lambda _: {"color": "#4a4a4a", "weight": 0.5, "fillColor": "#6c757d", "fillOpacity": 0.9},
+            ).add_to(fmap)
+        civic = buildings[buildings["land_use"] == "civic"] if has_civic else buildings.iloc[0:0]
+        if len(civic):
+            folium.GeoJson(
+                civic[["facility_type", "facility_name", "floors", "geometry"]].__geo_interface__,
+                name="Civic facilities",
+                tooltip=folium.GeoJsonTooltip(fields=["facility_name", "floors"], aliases=["Facility", "Floors"]),
+                style_function=lambda f: {
+                    "color": CIVIC_STYLE[f["properties"]["facility_type"]][1], "weight": 2, "fillOpacity": 0.95,
+                    "fillColor": CIVIC_STYLE[f["properties"]["facility_type"]][0],
+                },
+            ).add_to(fmap)
     # No-build zones drawn last so they stay visible over parcels.
     for zone in no_build_geoms:
         folium.GeoJson(
@@ -403,14 +452,15 @@ def _hex(rgba):
     return "#{:02x}{:02x}{:02x}".format(*rgba[:3])
 
 
-def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, buildings, height=600, suffix="", season="all"):
+def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, buildings, height=600, suffix="", season="all",
+                    amenities=None):
     """2D / 3D toggle above the map, plus camera presets for the 3D view."""
     cam_key = f"{prefix}_camera"
     st.session_state.setdefault(cam_key, "oblique")
     view = st.radio("Map view", ["2D Map", "3D City & Street View"], horizontal=True, key=f"{prefix}_view_mode")
     if view == "2D Map":
         fmap = build_map(manual_analysis.site, manual_analysis.no_build, roads, parcels, buildings, season=season,
-                         auto_nobuild=auto_gdf)
+                         auto_nobuild=auto_gdf, amenities=amenities)
         if season != "all":
             st.caption(f"Season view: {SEASON_LABELS[season]}. The basemap is lightly tinted to match.")
         st_folium(fmap, height=height, use_container_width=True, returned_objects=[], key=f"{prefix}_map_2d{suffix}")
@@ -432,7 +482,7 @@ def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, bui
     try:
         deck = create_3d_deck(
             site_gdf, manual_nobuild_gdf, roads, parcels, buildings, camera_preset=preset, season=season,
-            auto_nobuild_gdf=auto_gdf,
+            auto_nobuild_gdf=auto_gdf, amenities_gdf=amenities,
         )
     except Exception as exc:  # shown as guidance, not a stack trace
         st.error(f"The 3D view could not be built ({type(exc).__name__}: {exc}). The 2D map is still available.")
@@ -443,6 +493,10 @@ def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, bui
         ("Commercial", _hex(COMMERCIAL_COLOR)),
         ("Park / open space", _hex(PARK_COLOR)),
         ("Roads", _hex(ROAD_COLOR)),
+        ("Hospital", _hex(CIVIC_COLORS["hospital"][0])),
+        ("Police station", _hex(CIVIC_COLORS["police"][0])),
+        ("School", _hex(CIVIC_COLORS["school"][0])),
+        ("Park gym & court", _hex(GYM_COLOR)),
         ("No-build zone", _hex(NOBUILD_LINE_COLOR)),
         ("Existing highway / river (OSM)", _hex(AUTO_NOBUILD_FILL_COLOR)),
         ("Site boundary", _hex(SITE_LINE_COLOR)),
@@ -552,6 +606,16 @@ def render_assumptions_panel():
 - **Infeasible target**: the upper bound is net developable area × coverage × residential floors ×
   efficiency ÷ net area per household × household size. A target above it triggers an "infeasible" alert.
 
+#### Civic facilities and park amenities
+- **Civic parcels** are taken from non-park parcels, preferably on arterials: at least 1 hospital / primary health
+  center per 25,000 target population, 1 police / emergency station per 30,000 and 1 public school per 12,000
+  (rounded up, never fewer than one of each). Civic never takes more than 15% of the non-park parcels; a shortfall raises an alert.
+- Civic buildings are 5 floors (hospital), 2 (police) and 3 (school). They are **not** counted in the population
+  capacity, and civic area is left out of the land-use share check.
+- **Park micro-zones** (parks over 1,500 m² only): an open-air gym and sports court pad, walking paths and four
+  tree-canopy clusters, placed by a fixed rule so results repeat. They are illustrative and do not change any metric except the
+  reported gym area.
+
 #### Seasonal indices (conceptual planning heuristics)
 - **Monsoon.** Impervious surface ratio = (road right-of-way area + building footprint area) ÷ net site area;
   a runoff warning appears above **{IMPERVIOUS_WARN:.0%}**. Water-buffer safety = share of parcels that are not
@@ -637,14 +701,14 @@ def render_comparison(analysis, site_gdf, nobuild_gdf):
             with col:
                 st.markdown(f"**{s.scenario_id}: {s.name}**")
                 fmap = build_map(manual_analysis.site, manual_analysis.no_build, s.roads, s.parcels, s.buildings, legend=False,
-                                season=season, auto_nobuild=auto_gdf)
+                                season=season, auto_nobuild=auto_gdf, amenities=s.amenities)
                 st_folium(fmap, height=420, use_container_width=True, returned_objects=[], key=f"cmp_map_{s.scenario_id}")
         st.caption("Select a single scenario above to explore it in 3D.")
     else:
         s = next(x for x in suite if view.startswith(x.scenario_id + ":"))
         render_map_view(
             "cmp", site_gdf, nobuild_gdf, analysis, s.roads, s.parcels, s.buildings,
-            suffix=f"_{s.scenario_id}", season=season,
+            suffix=f"_{s.scenario_id}", season=season, amenities=s.amenities,
         )
 
     # -- metrics table
@@ -805,7 +869,7 @@ if mode == "Scenario comparison":
     render_comparison(analysis, site_gdf, nobuild_gdf)
     st.stop()
 
-parcels = buildings = capacity = metrics = seasonal = None
+parcels = buildings = capacity = metrics = seasonal = amenities = None
 try:
     with st.spinner("Generating road network..."):
         roads, road_warning = generate_road_network(
@@ -813,7 +877,10 @@ try:
         )
     if shares_ok:
         with st.spinner("Generating parcels, buildings and metrics..."):
-            parcels = generate_parcels(site_gdf, nobuild_gdf, roads, residential, commercial, green)
+            parcels = generate_parcels(
+                site_gdf, nobuild_gdf, roads, residential, commercial, green, target_population=int(target_population)
+            )
+            amenities = generate_park_amenities(parcels)
             buildings = generate_buildings(parcels, assumptions)
             capacity = estimate_capacity(buildings, assumptions)
             metrics = evaluate_scenario(
@@ -856,7 +923,7 @@ st.caption(
     f"Roads: {road_pattern}, {road_spacing} m spacing at {road_angle}°."
 )
 
-render_map_view("single", site_gdf, nobuild_gdf, analysis, roads, parcels, buildings, season=season)
+render_map_view("single", site_gdf, nobuild_gdf, analysis, roads, parcels, buildings, season=season, amenities=amenities)
 
 if seasonal is not None:
     render_seasonal_panel(seasonal, season)
@@ -902,6 +969,15 @@ if metrics is not None:
     r3.metric("Total nodes", rc.nodes)
     r4.metric("Avg node degree", f"{rc.avg_degree:.2f}")
     r5.metric("Dead-end ratio", f"{rc.dead_end_ratio:.1%}", help="Degree-1 nodes / all nodes")
+
+    st.subheader("Civic facilities & park amenities")
+    civic = civic_summary(parcels, int(target_population))
+    f1, f2, f3, f4 = st.columns(4)
+    for col, t, label in zip((f1, f2, f3), FACILITY_TYPES, ("Hospitals / Health Centers", "Police Stations", "Public Schools")):
+        col.metric(label, civic["present"][t], help=f"Required: {civic['required'][t]} ({FACILITY_LABELS[t]}, "
+                   "at least 1 per 25,000 / 30,000 / 12,000 people)")
+    f4.metric("Park gym & court area", f"{gym_area_m2(amenities):,.0f} m²",
+              help="Open-air gym and sports court pads in parks larger than 1,500 m².")
 
     st.subheader("Population capacity vs target")
     pc = metrics.population

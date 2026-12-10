@@ -15,7 +15,7 @@ from core.buildings import (
     generate_buildings,
 )
 from core.metrics import ScenarioMetrics, evaluate_scenario
-from core.parcels import generate_parcels
+from core.parcels import civic_summary, generate_park_amenities, generate_parcels, gym_area_m2
 from core.roads import generate_road_network
 
 FORMAT = "nagargraph.scenario"
@@ -59,6 +59,7 @@ class Scenario:
     road_warning: str = ""
     seasonal_warnings: dict = field(default_factory=dict)  # season -> [warning, ...]
     seasonal_assumptions: dict = field(default_factory=dict)  # conceptual-heuristic constants
+    amenities: gpd.GeoDataFrame | None = None  # park micro-zones (derived from the parcels)
 
 
 # ---- Metric flattening -----------------------------------------------------
@@ -97,6 +98,17 @@ def flatten_metrics(m: ScenarioMetrics, households: int, residential_floor_area_
         max_feasible_population=int(m.max_feasible_population),
         warning_count=len(m.warnings),
     )
+    return out
+
+
+def flatten_civic(parcels: gpd.GeoDataFrame, amenities: gpd.GeoDataFrame | None, target_population: float) -> dict:
+    """Facility counts (and how many are required) plus the park gym area."""
+    c = civic_summary(parcels, target_population)
+    out: dict = {}
+    for t, key in (("hospital", "hospitals"), ("police", "police"), ("school", "schools")):
+        out[f"civic_{key}"] = c["present"][t]
+        out[f"civic_{key}_required"] = c["required"][t]
+    out["park_gym_area_m2"] = gym_area_m2(amenities)
     return out
 
 
@@ -161,7 +173,9 @@ def run_scenario(
     parcels = generate_parcels(
         site_gdf, nobuild_gdf, roads,
         inputs["residential_pct"], inputs["commercial_pct"], inputs["park_pct"],
+        target_population=inputs["target_population"],
     )
+    amenities = generate_park_amenities(parcels)
     buildings = generate_buildings(parcels, assumptions)
     capacity = estimate_capacity(buildings, assumptions)
     metrics = evaluate_scenario(
@@ -174,6 +188,7 @@ def run_scenario(
     )
     flat = flatten_metrics(metrics, capacity.households, capacity.residential_floor_area_m2)
     flat.update(flatten_seasonal(seasonal))
+    flat.update(flatten_civic(parcels, amenities, inputs["target_population"]))
     return Scenario(
         scenario_id=scenario_id,
         name=name,
@@ -188,6 +203,7 @@ def run_scenario(
         road_warning=road_warning,
         seasonal_warnings={k: list(v.warnings) for k, v in seasonal.items()},
         seasonal_assumptions=seasonal["monsoon"].assumptions_dict,
+        amenities=amenities,
     )
 
 
@@ -419,6 +435,17 @@ def comparison_rows(suite: list[Scenario], season: str = "all") -> list[tuple[st
                 lambda m, i, k=key: f"{m[f'violation_{k}_m2']:.2f}",
             )
         )
+    for label, key in (("Hospitals / Health Centers", "hospitals"), ("Police / Emergency Stations", "police"),
+                       ("Public Schools", "schools")):
+        rows.append(
+            row(
+                "Civic facilities & park amenities",
+                label + " (built / required)",
+                lambda m, i, k=key: f"{m.get(f'civic_{k}', 0)} / {m.get(f'civic_{k}_required', 0)}",
+            )
+        )
+    rows.append(row("Civic facilities & park amenities", "Park gym & court area (m2)",
+                    lambda m, i: f"{m.get('park_gym_area_m2', 0.0):,.0f}"))
     rows.append(row("Alerts", "Warnings raised", lambda m, i: str(m["warning_count"])))
     for name in SEASONS if season == "all" else (season,):
         for label, key, fmt in SEASON_ROWS[name]:

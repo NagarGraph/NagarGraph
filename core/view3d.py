@@ -24,6 +24,7 @@ from shapely.ops import substring, unary_union
 
 from core.buildings import FLOOR_HEIGHT_M  # building elevation = floors * FLOOR_HEIGHT_M
 from core.climate import SEASON_TINTS
+from core.parcels import AMENITY_MIN_PARK_M2, PATH_WIDTH_M, cluster_tree_points, generate_park_amenities
 from core.roads import estimate_utm_crs
 
 
@@ -52,7 +53,17 @@ TREE_CANOPY_COLORS = ([34, 139, 74, 245], [52, 168, 83, 245], [27, 120, 66, 245]
 GROUND_TINTS = {
     "residential": [244, 214, 178, 110],
     "commercial": [196, 188, 240, 110],
+    "civic": [203, 213, 225, 130],
 }
+# Civic buildings: (fill, edge) per facility type. Hospital crimson/white, police navy/gold, school teal.
+CIVIC_COLORS = {
+    "hospital": ([200, 16, 46, 255], [255, 255, 255, 255]),
+    "police": ([20, 40, 110, 255], [212, 175, 55, 255]),
+    "school": ([13, 148, 136, 255], [204, 251, 241, 255]),
+}
+GYM_COLOR = [37, 99, 168, 255]  # court-blue pad
+GYM_LINE_COLOR = [255, 255, 255, 255]  # white court markings
+PATH_COLOR = [214, 190, 150, 255]  # packed-gravel walking paths
 BUILDING_COLORS = {"residential": RESIDENTIAL_COLOR, "commercial": COMMERCIAL_COLOR}
 ROAD_WIDTH_M = {"arterial": 12.0, "secondary": 8.0}  # matches the right-of-way widths
 BUILDING_MATERIAL = {
@@ -66,6 +77,8 @@ _LITERAL = pdk.types.String  # pydeck would otherwise send plain strings as expr
 
 # Heights above the ground plane, in metres
 PARK_ELEVATION_M = 0.5  # turf slab
+GYM_ELEVATION_M = 0.8  # open-air gym & court pad
+PATH_ELEVATION_M = 0.55  # walking paths, just above the turf
 NOBUILD_ELEVATION_M = 0.2  # water surface
 NOBUILD_BORDER_ELEVATION_M = 0.25
 ROAD_ELEVATION_M = 0.15  # road surface
@@ -224,6 +237,19 @@ def tree_positions(parks_wgs: gpd.GeoDataFrame | None, utm) -> list[tuple[float,
     return [(round(float(a), 6), round(float(b), 6), int(c)) for a, b, c in zip(lon, lat, shades)]
 
 
+def cluster_tree_positions(amenities: gpd.GeoDataFrame | None, utm) -> list[tuple[float, float, int]]:
+    """Trees of the park canopy clusters: ``(lon, lat, colour_index)``, five per cluster."""
+    if amenities is None or len(amenities) == 0:
+        return []
+    clusters = amenities[amenities["zone"] == "tree_cluster"].to_crs(utm)
+    pts = [p for geom in clusters.geometry for p in cluster_tree_points(geom.centroid.x, geom.centroid.y)]
+    if not pts:
+        return []
+    xs, ys = zip(*pts)
+    lon, lat = Transformer.from_crs(utm, 4326, always_xy=True).transform(np.array(xs), np.array(ys))
+    return [(round(float(a), 6), round(float(b), 6), k % len(TREE_CANOPY_COLORS)) for k, (a, b) in enumerate(zip(lon, lat))]
+
+
 def _path_records(roads: gpd.GeoDataFrame | None) -> list[dict]:
     records: list[dict] = []
     if roads is None:
@@ -321,6 +347,7 @@ def create_3d_deck(
     align_street_view: bool = True,
     season: str = "all",
     auto_nobuild_gdf: gpd.GeoDataFrame | None = None,
+    amenities_gdf: gpd.GeoDataFrame | None = None,
 ) -> pdk.Deck:
     """Build the interactive 3D deck (EPSG:4326 inputs; missing layers are skipped).
 
@@ -343,6 +370,7 @@ def create_3d_deck(
     layers: list[pdk.Layer] = []
     utm = estimate_utm_crs(site)
     parks_gdf = None
+    amenities = _wgs84(amenities_gdf if amenities_gdf is not None else generate_park_amenities(parcels))
 
     if season in SEASON_TINTS:
         minx, miny, maxx, maxy = site.total_bounds
@@ -398,6 +426,43 @@ def create_3d_deck(
                 get_elevation="elevation", get_fill_color=PARK_COLOR, material=False,
             )
         )
+
+    if amenities is not None:
+        paths = amenities[amenities["zone"] == "path"]
+        gyms = amenities[amenities["zone"] == "gym_court"]
+        if len(paths):
+            layers.append(
+                pdk.Layer(
+                    "PathLayer",
+                    data=[
+                        {"path": [[round(x, 6), round(y, 6), PATH_ELEVATION_M] for x, y in line.coords],
+                         "tooltip": "Walking path"}
+                        for line in paths.geometry
+                    ],
+                    id="park-paths", get_path="path", get_width=PATH_WIDTH_M, width_units=_LITERAL("meters"),
+                    width_min_pixels=1, get_color=PATH_COLOR, cap_rounded=True, joint_rounded=True, pickable=True,
+                )
+            )
+        if len(gyms):
+            layers.append(
+                _polygon_layer(
+                    "park-gym",
+                    _polygon_records(
+                        gyms,
+                        lambda r: {"elevation": GYM_ELEVATION_M,
+                                   "tooltip": f"Open-Air Gym & Sports Court, {float(r['area_m2']):,.0f} m²"},
+                    ),
+                    filled=True, stroked=False, extruded=True, wireframe=False, pickable=True,
+                    get_elevation="elevation", get_fill_color=GYM_COLOR, material=False,
+                )
+            )
+            layers.append(
+                pdk.Layer(
+                    "PathLayer", data=_outline_records(gyms, GYM_ELEVATION_M + 0.05, "Open-Air Gym & Sports Court"),
+                    id="park-gym-lines", get_path="path", get_width=0.25, width_units=_LITERAL("meters"),
+                    width_min_pixels=1, get_color=GYM_LINE_COLOR, pickable=False,
+                )
+            )
 
     if nobuild is not None:
         layers.append(
@@ -461,7 +526,12 @@ def create_3d_deck(
                 )
             )
 
-    trees = tree_positions(parks_gdf, utm) if parks_gdf is not None else []
+    trees = []
+    if parks_gdf is not None:
+        planned = set(amenities["parcel_id"]) if amenities is not None else set()
+        # Parks with micro-zones get hand-placed tree clusters instead of the random scatter.
+        scatter = parks_gdf[~parks_gdf["parcel_id"].isin(planned)] if "parcel_id" in parks_gdf.columns else parks_gdf
+        trees = tree_positions(scatter, utm) + cluster_tree_positions(amenities, utm)
     if trees:
         layers.append(
             pdk.Layer(
@@ -481,6 +551,31 @@ def create_3d_deck(
                 material={"ambient": 0.6, "diffuse": 0.6, "shininess": 8, "specularColor": [20, 40, 20]},
             )
         )
+
+    if buildings is not None and "facility_type" in buildings.columns:
+        civic = buildings[buildings["land_use"] == "civic"]
+        buildings = buildings[buildings["land_use"] != "civic"]
+        if len(civic):
+            layers.append(
+                _polygon_layer(
+                    "civic-buildings",
+                    _polygon_records(
+                        civic,
+                        lambda r: {
+                            "facility_type": r["facility_type"],
+                            "floors": int(r["floors"]),
+                            "elevation": building_elevation(r["floors"]),
+                            "fill_color": CIVIC_COLORS[r["facility_type"]][0],
+                            "line_color": CIVIC_COLORS[r["facility_type"]][1],
+                            "tooltip": f"{r['facility_name']}, {int(r['floors'])} floors "
+                                       f"({building_elevation(r['floors']):.1f} m)",
+                        },
+                    ),
+                    filled=True, stroked=False, extruded=True, wireframe=True, pickable=True,
+                    get_elevation="elevation", get_fill_color="fill_color", get_line_color="line_color",
+                    material=BUILDING_MATERIAL,
+                )
+            )
 
     if buildings is not None:
         layers.append(
