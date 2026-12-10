@@ -60,7 +60,9 @@ from core.plot_inspector import (
     rain_absorption_indicator,
 )
 from core.osm_context import fetch_osm_no_build, merge_osm_into_analysis
+from core.placement import resolve_placement
 from core.prompt_parser import LLM_MODE, config_for_key, parse_planning_prompt_ex
+from core.tour import make_tour, tour_available
 from core.parcels import (
     FACILITY_LABELS,
     FACILITY_TYPES,
@@ -415,17 +417,29 @@ iframe { border-radius: 14px; border: 1px solid #1e293b; }
 .ng-bar { display: flex; height: 10px; border-radius: 6px; overflow: hidden; background: #e2e8f0; margin: .4rem 0 .15rem 0; }
 .ng-bar span { display: block; height: 100%; }
 .ng-plot { border: 2px solid #1f4ed8; border-radius: 14px; padding: .8rem 1rem; background: #f8fbff; margin-top: .6rem; }
+.ng-insight { margin: .35rem 0 .2rem; padding: .45rem .7rem; border-left: 3px solid #0ea5e9; background: #f0f9ff; border-radius: 4px; color: #0c4a6e; font-size: .88rem; }
 .ng-plot h4 { margin: 0 0 .5rem 0; font-size: 1rem; color: #0f172a; }
 </style>
 """
 st.markdown(STUDIO_CSS, unsafe_allow_html=True)
-st.markdown(
+
+
+def replay_tour() -> None:
+    """Button callback: a new tour key makes the browser treat the walkthrough as unseen, so it plays in full."""
+    st.session_state["tour_run"] = int(st.session_state.get("tour_run", 0)) + 1
+    st.session_state["tour_replay"] = True
+
+
+_c_bar, _c_tour = st.columns([6, 1.3], vertical_alignment="center")
+_c_bar.markdown(
     '<div class="ng-bar"><span class="ng-title">NagarGraph</span>'
     '<span class="ng-sub">Architect &amp; Civil Engineering Studio</span>'
     '<span class="ng-badge" title="Capacity, climate and FAR figures are simplified planning heuristics, '
     'not regulatory or engineering results.">Conceptual &middot; non-regulatory</span></div>',
     unsafe_allow_html=True,
 )
+_c_tour.button("🧭 Guided Tour", key="tour_button", on_click=replay_tour, type="primary", width="stretch",
+               help="Replay the spotlight walkthrough of the studio.")
 
 # ---- Describe your layout (plain-English prompt) --------------------------
 PROMPT_CHIPS = [  # (short label, full prompt applied when clicked)
@@ -485,18 +499,27 @@ def _llm_config():
     return None
 
 
+PROMPT_HISTORY_KEPT = 3
+
+
 def apply_prompt(text=None):
     """Button callback: parse the prompt and write the result into the sidebar widgets."""
     ss = st.session_state
     if text is not None:
         ss["prompt_text"] = text
-    result = parse_planning_prompt_ex(ss.get("prompt_text", ""), _current_targets(), llm_config=_llm_config())
+    history = list(ss.get("prompt_history") or [])[-PROMPT_HISTORY_KEPT:]  # the last 3 interactions refine this one
+    result = parse_planning_prompt_ex(ss.get("prompt_text", ""), _current_targets(), llm_config=_llm_config(),
+                                      history=history)
     for name, widget in _WIDGETS.items():
         ss[widget] = result.targets[name]
     ss["w_season"] = SEASON_LABELS[result.targets["season"]]  # (follow-ups start from the current widget values)
     ss["prompt_feedback"] = {"changes": result.changes, "recognized": result.recognized, "llm_used": result.llm_used,
                              "llm_error": result.llm_error, "toast": True, "mode": result.mode,
-                             "before_after": result.before_after, "unrecognized": result.unrecognized}
+                             "before_after": result.before_after, "unrecognized": result.unrecognized,
+                             "placements": result.placements, "placed": [], "insight": result.insight}
+    ss["pending_placements"] = list(result.placements)  # resolved to pins once the site is loaded
+    summary = "; ".join(list(result.changes) + [p["label"] for p in result.placements]) or "nothing changed"
+    ss["prompt_history"] = (history + [{"prompt": ss.get("prompt_text", ""), "summary": summary}])[-PROMPT_HISTORY_KEPT:]
 
 
 # manual architect pins and drawn boundaries live in session state
@@ -591,7 +614,7 @@ def render_pending_boundary_bar() -> None:
 def prompt_bar() -> None:
     """One row: the prompt box with Apply, then three quick presets."""
     c_form, *c_chips = st.columns([7, 1.5, 1.5, 1.5], vertical_alignment="bottom")
-    with c_form:
+    with c_form, st.container(key="prompt_box"):
         with st.form("prompt_form", border=False):
             c_in, c_go = st.columns([6, 1], vertical_alignment="bottom")
             c_in.text_input(
@@ -615,7 +638,9 @@ def render_interpretation(fb: dict) -> None:
     pills = [f'<span class="ng-pill {"ng-mode-llm" if llm else "ng-mode-rule"}">Mode: {_esc(fb.get("mode"))}</span>']
     for label, before, after in fb.get("before_after") or []:
         pills.append(f'<span class="ng-pill ng-change">{_esc(label)}: {_esc(before)} &rarr; {_esc(after)}</span>')
-    if not fb.get("before_after"):
+    for label in fb.get("placed") or []:
+        pills.append(f'<span class="ng-pill ng-change">&#128205; {_esc(label)}</span>')
+    if not fb.get("before_after") and not fb.get("placements"):
         pills.append('<span class="ng-pill ng-same">No setting changed'
                      + (" (those values were already in place)" if fb.get("recognized") else "") + "</span>")
     for note in fb.get("unrecognized") or []:
@@ -625,12 +650,14 @@ def render_interpretation(fb: dict) -> None:
         + "".join(pills) + "</div>",
         unsafe_allow_html=True,
     )
+    if fb.get("insight"):
+        st.markdown(f'<div class="ng-insight"><b>Trade-off insight:</b> {_esc(fb["insight"])}</div>', unsafe_allow_html=True)
     if llm:
         st.caption("The AI model filled in details the built-in rules did not catch; rule-based values always win. "
                    "Words listed as not recognized may still have been used by the model.")
     if fb.get("llm_error"):
         st.caption(fb["llm_error"])
-    if not fb.get("before_after") and not fb.get("recognized"):
+    if not fb.get("before_after") and not fb.get("recognized") and not fb.get("placements"):
         st.caption("Try a population (\"50k people\"), land-use shares (\"30% parks\"), a grid (\"rotated 45 degrees\", "
                    "\"spacing 150m\"), building height (\"high-rise\") or a season (\"monsoon\").")
 
@@ -646,8 +673,9 @@ st.sidebar.markdown('<div class="ng-side-title">Studio controls</div>', unsafe_a
 upload = None
 
 with st.sidebar.expander("1. Site & Draw Boundary", expanded=True):
-    source = st.radio("Site source", SITE_SOURCES, key="w_site_source",
-                      help="Use the sample, upload a GeoJSON file, or draw the boundary on the map.")
+    with st.container(key="site_source"):
+        source = st.radio("Site source", SITE_SOURCES, key="w_site_source",
+                          help="Use the sample, upload a GeoJSON file, or draw the boundary on the map.")
     if source == "Upload GeoJSON":
         upload = st.file_uploader("GeoJSON file", type=["geojson", "json"])
     elif source == "Draw on map":
@@ -667,29 +695,30 @@ with st.sidebar.expander("1. Site & Draw Boundary", expanded=True):
              "it does not change the layout. Needs an internet connection.",
     )
 
-with st.sidebar.expander("2. Road Grid & Zoning", expanded=True):
-    road_pattern = st.selectbox("Road pattern", PATTERNS, key="w_road_pattern")
-    road_spacing = st.slider("Road spacing (m)", 40, 300, 120, step=10, key="w_road_spacing")
-    road_angle = st.slider("Road angle (degrees)", 0, 180, 0, step=5, key="w_road_angle")
-    st.markdown("**Land use (%)**")
-    residential = st.slider("Residential", 0, 100, 50, key="w_residential")
-    commercial = st.slider("Commercial", 0, 100, 15, key="w_commercial")
-    green = st.slider("Park / open space", 0, 100, 15, key="w_green")
-    roads_pct = st.slider("Roads and utilities", 0, 100, 20, key="w_roads_pct")
-    total_pct = residential + commercial + green + roads_pct
-    shares_ok = total_pct == 100
-    if shares_ok:
-        st.success("Land-use shares sum to 100%")
-    else:
-        st.error(f"Land-use shares sum to {total_pct}%; they must sum to 100%.")
-    st.caption(
-        "Roads take the space their spacing implies. Residential, commercial and park "
-        "shares are applied to the remaining parcel area in these proportions."
-    )
-    target_population = st.number_input(
-        "Target population", min_value=1000, max_value=1_000_000, value=40_000, step=1000,
-        key="w_target_population",
-    )
+with st.sidebar.container(key="zoning_accordion"):
+    with st.sidebar.expander("2. Road Grid & Zoning", expanded=True):
+        road_pattern = st.selectbox("Road pattern", PATTERNS, key="w_road_pattern")
+        road_spacing = st.slider("Road spacing (m)", 40, 300, 120, step=10, key="w_road_spacing")
+        road_angle = st.slider("Road angle (degrees)", 0, 180, 0, step=5, key="w_road_angle")
+        st.markdown("**Land use (%)**")
+        residential = st.slider("Residential", 0, 100, 50, key="w_residential")
+        commercial = st.slider("Commercial", 0, 100, 15, key="w_commercial")
+        green = st.slider("Park / open space", 0, 100, 15, key="w_green")
+        roads_pct = st.slider("Roads and utilities", 0, 100, 20, key="w_roads_pct")
+        total_pct = residential + commercial + green + roads_pct
+        shares_ok = total_pct == 100
+        if shares_ok:
+            st.success("Land-use shares sum to 100%")
+        else:
+            st.error(f"Land-use shares sum to {total_pct}%; they must sum to 100%.")
+        st.caption(
+            "Roads take the space their spacing implies. Residential, commercial and park "
+            "shares are applied to the remaining parcel area in these proportions."
+        )
+        target_population = st.number_input(
+            "Target population", min_value=1000, max_value=1_000_000, value=40_000, step=1000,
+            key="w_target_population",
+        )
 
 with st.sidebar.expander("3. Civic & Engineering Scenarios", expanded=False):
     st.markdown("**Masterplan archetype**")
@@ -727,7 +756,8 @@ with st.sidebar.expander("3. Civic & Engineering Scenarios", expanded=False):
         st.button("Add pin", on_click=add_coord_pin, key="add_coord_pin", width="stretch")
 
     st.markdown("**Weather / season**")
-    season_label = st.selectbox("Weather / Season Condition", list(SEASON_LABELS.values()), key="w_season")
+    with st.container(key="season_selector"):
+        season_label = st.selectbox("Weather / Season Condition", list(SEASON_LABELS.values()), key="w_season")
     season = next(key for key, label in SEASON_LABELS.items() if label == season_label)
     st.caption("Seasonal indices are conceptual heuristics. Wind is not modelled.")
 
@@ -899,7 +929,8 @@ def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, bui
     """
     cam_key = f"{prefix}_camera"
     st.session_state.setdefault(cam_key, "oblique")
-    view = st.radio("Map view", ["2D Map", "3D City & Street View"], horizontal=True, key=f"{prefix}_view_mode")
+    with st.container(key="view_mode_toggle" if prefix == "single" else f"view_mode_toggle_{prefix}"):
+        view = st.radio("Map view", ["2D Map", "3D City & Street View"], horizontal=True, key=f"{prefix}_view_mode")
     weather = compute_weather(site_gdf, nobuild_gdf, roads, parcels, buildings, season)
     realistic = False
     theme = DEFAULT_THEME
@@ -1404,6 +1435,23 @@ def render_draw_canvas() -> None:
     handle_drawings(out, allow_pins=False)
 
 
+def run_guided_tour() -> None:
+    """Show the spotlight tour once to a first-time visitor (the browser remembers it) and again on every replay."""
+    if not tour_available():
+        return
+    try:
+        tour = make_tour(int(ss.get("tour_run", 0)))
+        if tour is None:
+            return
+        if ss.pop("tour_replay", False) or not ss.get("tour_auto_started"):
+            ss["tour_auto_started"] = True
+            tour.start()
+    except Exception:  # noqa: BLE001 - the walkthrough is a nicety: never let it take the studio down
+        return
+
+
+run_guided_tour()
+
 if source == "Draw on map" and not ss.get("drawn_site"):
     render_draw_canvas()
     st.stop()
@@ -1456,6 +1504,32 @@ if osm_auto:
     else:
         analysis = merge_osm_into_analysis(analysis, auto_gdf)  # engine sees manual + auto zones
 nobuild_gdf = gpd.GeoDataFrame(geometry=analysis.no_build, crs=4326)
+
+
+def place_prompt_pins() -> bool:
+    """Turn the prompt's spatial intents ("hospital near center") into architect pins inside the site."""
+    todo = ss.pop("pending_placements", None) or []
+    if not todo:
+        return False
+    placed_pins, report, existing = [], [], list(pins)
+    for item in todo:
+        pin = resolve_placement(site_gdf, manual_nobuild_gdf, item["brush"], item["relation"], auto_gdf=auto_gdf,
+                                existing_pins=existing)
+        if pin is None:
+            report.append(f"{item['label']}: no free spot found, so nothing was placed")
+        else:
+            placed_pins.append(pin)
+            existing.append(pin)
+            report.append(f"{item['label']}: pin placed")
+    if placed_pins:
+        ss["manual_pins"] = list(ss.get("manual_pins") or []) + placed_pins
+    if ss.get("prompt_feedback") is not None:
+        ss["prompt_feedback"]["placed"] = report
+    return bool(placed_pins)
+
+
+if place_prompt_pins():
+    st.rerun()  # redraw with the new pins in place
 terrain, climate_ctx = None, {}
 if use_env:
     with st.spinner("Looking up terrain and local climate (Open-Meteo)..."):
@@ -1517,6 +1591,11 @@ def climate_score(results, season_key):
 
 def render_kpis() -> None:
     """Four-number summary strip under the map."""
+    with st.container(key="kpi_strip"):
+        _render_kpi_columns()
+
+
+def _render_kpi_columns() -> None:
     k1, k2, k3, k4 = st.columns(4)
     if metrics is None:
         for col, label in zip((k1, k2, k3, k4), ("Est. Population", "Building Density (FSI)", "Green Coverage", "Climate Score")):

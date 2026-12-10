@@ -510,4 +510,36 @@ def test_prompt_pill_box_shows_mode_changes_and_the_unapplied_location_note():
     assert not at.exception and not at.error
     boxes = pillboxes(at)
     assert len(boxes) == 1
-    assert "Built-in Rule Parser" in boxes[0] and "Population" in boxes[0] and "near the lake" in boxes[0]
+    assert "Built-in Rule Parser" in boxes[0] and "Population" in boxes[0]
+    assert "Park Pocket near water: pin placed" in boxes[0]  # "parks near the lake" is now a spatial placement
+    at.text_input(key="prompt_text").set_value("futuristic feel near the lake")
+    click(at, "Apply")
+    assert "near the lake" in pillboxes(at)[0] and "map click tool" in pillboxes(at)[0]  # no facility: still just a hint
+
+
+def test_spatial_prompt_places_a_pin_and_shows_a_trade_off_insight_and_history():
+    at = run_app()
+    at.text_input(key="prompt_text").set_value("50k people, hospital near center")
+    click(at, "Apply")
+    assert not at.exception and not at.error
+    pins = at.session_state["manual_pins"]
+    assert len(pins) == 1 and pins[0]["brush"] == "Hospital"
+    box = pillboxes(at)[0]
+    assert "Hospital near the center: pin placed" in box and "Population" in box
+    insight = [m.value for m in at.markdown if m.value.startswith('<div class="ng-insight">')]
+    assert len(insight) == 1 and "Trade-off insight:" in insight[0] and insight[0].count(".") >= 1
+    assert [h["prompt"] for h in at.session_state["prompt_history"]] == ["50k people, hospital near center"]
+    # a long conversation keeps only the last three interactions
+    for text in ("30% parks", "monsoon", "high-rise", "spacing 150m"):
+        at.text_input(key="prompt_text").set_value(text)
+        click(at, "Apply")
+    assert [h["prompt"] for h in at.session_state["prompt_history"]] == ["monsoon", "high-rise", "spacing 150m"]
+    assert len(at.session_state["manual_pins"]) == 1  # the pin is not placed again by later prompts
+
+
+def test_guided_tour_button_replays_the_tour_with_a_new_key():
+    at = run_app()
+    assert not at.exception and at.session_state["tour_auto_started"]
+    run0 = at.session_state["tour_run"] if "tour_run" in at.session_state else 0
+    at.button(key="tour_button").click().run()
+    assert not at.exception and at.session_state["tour_run"] == run0 + 1

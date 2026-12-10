@@ -1,8 +1,9 @@
 geopandas>=1.0
 shapely>=2.0
 networkx>=3.0
-streamlit>=1.50
+streamlit>=1.51
 folium>=0.17
 streamlit-folium>=0.22
 pytest>=8.0
 pydeck>=0.9
+streamlit-tour>=1.1

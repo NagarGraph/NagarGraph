@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from core.buildings import FLOOR_HEIGHT_M
+from core.manual_edits import BRUSHES
+from core.placement import PLACEMENT_RELATIONS, placement_label, relation_label, short_brush_name
 
 # ---- Parameter model -------------------------------------------------------
 
@@ -189,6 +191,119 @@ _HEIGHT_M = re.compile(r"(?P<m>\d{1,3}(?:\.\d+)?)\s*(?:m|meters?|metres?)\s*(?:t
 _NEGATIVE_DIRS = {"decrease", "reduce", "lower", "cut", "trim", "shrink", "drop", "down", "less", "fewer", "remove"}
 
 
+# ---- Spatial placement ("hospital near the center") -------------------------------------------------------
+#
+# A placement is a (brush label, relation) pair; ``core.placement.resolve_placement`` turns it into a map pin.
+# ``PLACEMENT_FACILITY_PATTERNS`` / ``PLACEMENT_RELATION_PATTERNS`` are deliberately NOT underscore-prefixed:
+# they only classify words inside an already matched placement. The underscore-prefixed ``_PL_A`` / ``_PL_B``
+# (facility + location, location + facility) are what ``_all_patterns`` uses to mask understood words, so a
+# facility word alone ("a park") or a location alone ("near the lake") is still reported as not applied.
+# Only a facility together with a location is a placement.
+
+MAX_PLACEMENTS = 6
+PLACEMENT_FACILITY_WORDS: dict[str, str] = {
+    "Hospital": r"hospitals?|clinics?|health\s*cent(?:er|re)s?|phcs?",
+    "Police/Fire Station": (r"police\s*/\s*fire(?:\s*stations?)?|police(?:\s*(?:and\s*emergency\s*)?(?:stations?|posts?))?|"
+                            r"fire\s*(?:stations?|brigade)|emergency\s*stations?"),
+    "School": r"(?:public\s+|primary\s+|high\s+)?schools?",
+    "Transit Hub": (r"(?:transit|mobility|transport)\s*(?:hubs?|stations?)|bus\s*(?:stops?|stations?|terminals?|depots?)|"
+                    r"metro(?:\s*stations?)?|(?:railway|train|rail)\s*stations?"),
+    "Utility Yard / STP": (r"utility\s*yards?|sewage(?:\s*(?:treatment\s*)?plants?)?|stps?|(?:waste\s*water\s*|wastewater\s*)?"
+                           r"treatment\s*plants?"),
+    "Landmark Tower (12 floors)": r"landmark(?:\s*towers?)?|towers?",
+    "Park Pocket": r"pocket\s*parks?|parks?|gardens?|green\s*spaces?",
+    "No-Build Zone": r"no[\s-]*build(?:\s*zones?)?|keep[\s-]*clear(?:\s*zones?)?|keep\s+it\s+clear|keep[\s-]*out\s*zones?",
+}
+_FAC_ALL = "|".join(f"(?:{w})" for w in PLACEMENT_FACILITY_WORDS.values())
+PLACEMENT_FACILITY_PATTERNS: dict[str, re.Pattern] = {
+    label: re.compile(rf"\b(?:{w})\b", _I) for label, w in PLACEMENT_FACILITY_WORDS.items()}
+
+_SITE_NOUN = r"(?:site|plot|town|city|layout|map|area|neighbou?rhood|district|campus|project|development)"
+_AT = r"(?:in|at|near|around|close\s+to|towards?|by|on|within)"
+_REL_WORDS: dict[str, str] = {
+    "center": (
+        rf"(?:{_AT}\s+(?:the\s+)?(?:{_SITE_NOUN}\s+)?(?:center|centre|middle|heart|core|centroid)"
+        rf"(?:\s+of\s+(?:the\s+)?{_SITE_NOUN})?|centrally(?:\s+located)?|(?:a\s+)?central\s+(?:location|spot|position|area))"),
+    "near_water": (
+        r"(?:near|next\s+to|beside|by|close\s+to|adjacent\s+to|along|alongside|on|at|overlooking|facing|around)\s+"
+        r"(?:the\s+|a\s+|our\s+)?(?:(?:existing|main|big|large|nearest)\s+)?"
+        r"(?:water\s*bod(?:y|ies)|waterfront|water\s*front|water|lakes?|lakeside|lakefront|ponds?|rivers?|riverside|"
+        r"riverfront|canals?|waterways?|streams?)"),
+    "near_road": (
+        r"(?:near|next\s+to|beside|by|close\s+to|adjacent\s+to|along|alongside|off|on|fronting)\s+"
+        r"(?:the\s+|a\s+|our\s+)?(?:(?:existing|main|major|primary|big|nearest)\s+)?"
+        r"(?:highways?|(?:ring|arterial|main|major|primary)\s*roads?|arterials?|bypass(?:es)?|expressways?|roads?)"),
+}
+for _d in ("north", "south", "east", "west"):
+    _REL_WORDS[_d] = (
+        rf"(?:(?:in|on|at|to|towards?|along|near|across)\s+(?:the\s+)?{_d}(?:ern)?|(?:the\s+)?{_d}ern)"
+        rf"(?:[\s-]*(?:east|west|north|south)(?:ern)?)?(?:\s+(?:part|side|end|edge|portion|corner|section|half))?"
+        rf"(?:\s+of\s+(?:the\s+)?{_SITE_NOUN})?")
+PLACEMENT_RELATION_PATTERNS: dict[str, re.Pattern] = {
+    rel: re.compile(rf"\b{w}\b", _I) for rel, w in _REL_WORDS.items()}
+_REL_ALL = "|".join(f"(?:{_REL_WORDS[r]})" for r in ("center", "north", "south", "east", "west", "near_water", "near_road"))
+
+_PL_COUNT = r"(?:(?:a|an|one)\s+)?(?:(?:more|additional|extra|new|another|separate|small|big|large)\s+)*"
+# An explicit count ("2 hospitals", "three schools") is a count of facilities, not a placement: the placement
+# pattern may not start right after one (so the civic-count logic keeps owning it).
+_PL_NOCOUNT = (r"(?<!\d )(?<!\d)(?<!two )(?<!three )(?<!four )(?<!five )(?<!six )(?<!seven )(?<!eight )"
+               r"(?<!nine )(?<!ten )")
+_PL_LIST = (rf"(?:{_FAC_ALL})\b(?:\s*,\s*(?:{_FAC_ALL})\b|(?:\s+(?:and|or|plus)\s+|\s*[&+]\s*)"
+            rf"(?:(?:a|an|the|one|new)\s+)?(?:{_FAC_ALL})\b)*")
+_PL_BE = (r"(?:\s+(?:should\s+be|must\s+be|to\s+be|can\s+be|will\s+be|be|is|are|go|goes|placed|located|situated|built|"
+          r"sited|positioned|set|put|kept|ideally|preferably))*")
+_PL_A = re.compile(rf"\b{_PL_COUNT}{_PL_NOCOUNT}{_PL_LIST}{_PL_BE}\s*,?\s*(?:{_REL_ALL})\b", _I)
+_PL_LEAD = (r"(?:(?:put|place|build|add|locate|site|with|have|has|there|a|an|the|one|new|our|and|should|be|is|goes|go|"
+            r"lets|we|want|need|needs|can|could|please)\s+){0,4}")
+_PL_B = re.compile(rf"\b(?:{_REL_ALL})\b\s*,?\s*{_PL_LEAD}{_PL_COUNT}{_PL_NOCOUNT}{_PL_LIST}", _I)
+
+
+def _fac_label(word: str) -> str | None:
+    """Brush label for a facility word or label (``clinic``, ``Hospital``, ``transit hub``), else None."""
+    s = " ".join(str(word).split())
+    for label in BRUSHES:
+        if s.lower() == label.lower():
+            return label
+    for label, pattern in PLACEMENT_FACILITY_PATTERNS.items():
+        m = pattern.search(s)
+        if m and m.group(0).lower() == s.lower():
+            return label
+    return None
+
+
+def _rel_of(span: str) -> str | None:
+    hits = [(m.start(), -len(m.group(0)), rel) for rel, p in PLACEMENT_RELATION_PATTERNS.items() if (m := p.search(span))]
+    return min(hits)[2] if hits else None
+
+
+def _find_placements(text: str) -> tuple[list[tuple[str, str]], list[tuple[int, int]]]:
+    """``(placements, spans)``: every facility+location phrase, in order, plus the text spans they consumed."""
+    spans: list[tuple[int, int]] = []
+    found: list[tuple[int, list[tuple[str, str]]]] = []
+    for pattern in (_PL_A, _PL_B):
+        for m in pattern.finditer(text):
+            s, e = m.span()
+            if any(s < te and ts < e for ts, te in spans):  # the first reading of a stretch of text wins
+                continue
+            span_text = m.group(0)
+            rel = _rel_of(span_text)
+            facs = []
+            for label, p in PLACEMENT_FACILITY_PATTERNS.items():
+                hit = p.search(span_text)
+                if hit:
+                    facs.append((hit.start(), label))
+            if rel is None or not facs:
+                continue
+            spans.append((s, e))
+            found.append((s, [(label, rel) for _, label in sorted(facs)]))
+    ordered: list[tuple[str, str]] = []
+    for _, pairs in sorted(found, key=lambda f: f[0]):
+        for pair in pairs:
+            if pair not in ordered:
+                ordered.append(pair)
+    return ordered[:MAX_PLACEMENTS], spans
+
+
 @dataclass
 class Extraction:
     """What was found in a prompt (before it is applied to the current settings)."""
@@ -210,6 +325,8 @@ class Extraction:
     avoid_highways: bool | None = None
     share_deltas: dict[str, float] = field(default_factory=dict)  # percentage points, signed
     population_delta: tuple[str, float] | None = None  # ("abs", people) or ("pct", percent), signed
+    placements: list[tuple[str, str]] = field(default_factory=list)  # (brush label, relation), see PLACEMENT_RELATIONS
+    insight: str = ""  # the model's one-sentence trade-off insight (already sanitised)
 
     def recognized(self) -> list[str]:
         names = {
@@ -217,6 +334,7 @@ class Extraction:
             "angle": self.angle, "spacing": self.spacing, "floors": self.floors, "season": self.season,
             "civic": self.civic or None, "gym_parks": self.gym_parks, "avoid_highways": self.avoid_highways,
             "share_deltas": self.share_deltas or None, "population_delta": self.population_delta,
+            "placements": self.placements or None,
         }
         return [k for k, v in names.items() if v is not None]
 
@@ -383,6 +501,14 @@ def extract_with_rules(prompt_text: str) -> Extraction:
     """Deterministic extraction of every parameter the prompt mentions."""
     text = (prompt_text or "")[:MAX_PROMPT_CHARS]
     ext = Extraction()
+    # A placement phrase ("a hospital near the center", "tower in the north") is consumed whole: it must not
+    # also set the hospital count, the building height ("tower") or anything else, so it is blanked out first.
+    ext.placements, spans = _find_placements(text)
+    if spans:
+        chars = list(text)
+        for start, end in spans:
+            chars[start:end] = " " * (end - start)
+        text = "".join(chars)
     _population(text, ext)
     _shares(text, ext)
     _relative_shares(text, ext)
@@ -562,13 +688,18 @@ def apply_extraction(current_targets: dict | None, ext: Extraction) -> tuple[dic
 DEFAULT_LLM_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_LLM_MODEL = "gpt-4o-mini"
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
-GEMINI_MODEL = "gemini-2.0-flash"
+GEMINI_MODEL = "gemini-4-hydrogen"  # if this model is unavailable the request fails and the rule parser takes over
 PROVIDERS = ("openai", "gemini")
+LLM_MAX_OUTPUT_TOKENS = 600
+MAX_HISTORY = 3
+HISTORY_LINE_CHARS = 300
+MAX_INSIGHT_CHARS = 220
 
 _SYSTEM_PROMPT = (
-    "You extract urban-planning settings from one short user request. You are also given the CURRENT settings as JSON; "
-    "the request may be a follow-up that changes only some of them. Reply with ONLY a JSON object with exactly these "
-    "keys, using null for anything the request does not change or state: "
+    "You extract urban-planning settings from one short user request. You are also given the CURRENT settings as JSON "
+    "and, when present, the RECENT REQUESTS (oldest first) with what each one changed; the request may be a follow-up "
+    "such as 'make it bigger' or 'actually move the school to the south' that changes only some settings. "
+    "Reply with ONLY a JSON object with exactly these keys, using null for anything the request does not change or state: "
     '"target_population" (integer people, the final value), "residential_pct", "commercial_pct", "park_pct", '
     '"roads_pct" (final percentages 0-100, only if the request changes a share), '
     '"road_pattern" ("orthogonal_grid" or "offset_grid"), "road_angle_deg" (0-180), "road_spacing_m" (40-300), '
@@ -576,9 +707,49 @@ _SYSTEM_PROMPT = (
     '"season" ("monsoon", "summer", "winter" or "all"), '
     '"hospitals", "police_stations", "schools" (integer FINAL totals wanted, counting what the current settings '
     'already have; 0 or null when not mentioned), "gym_parks" (true/false), '
-    '"avoid_highways" (true to keep existing highways and rivers clear, false to ignore them). '
+    '"avoid_highways" (true to keep existing highways and rivers clear, false to ignore them), '
+    '"placements" (an array of {"facility", "location"} for every request to put a facility at a place, such as '
+    '"hospital near the center" or "park near the lake"; "facility" is one of the structure names in the schema, '
+    '"location" is one of center, north, south, east, west, near_water, near_road; use [] when none), '
+    'and "tradeoff_insight" (exactly ONE short sentence, at most 200 characters, on the urban-planning impact or '
+    "trade-off of the change; null when nothing changes). "
     "Do not invent values and do not add commentary."
 )
+
+
+def llm_response_schema(gemini: bool = False) -> dict:
+    """JSON schema of the model's reply. ``gemini=True`` uses Gemini's upper-case OpenAPI type names."""
+    def t(name: str) -> str:
+        return name.upper() if gemini else name
+
+    def number(kind: str = "number") -> dict:
+        return {"type": t(kind), "nullable": True}
+
+    return {
+        "type": t("object"),
+        "properties": {
+            "target_population": number("integer"),
+            "residential_pct": number(), "commercial_pct": number(), "park_pct": number(), "roads_pct": number(),
+            "road_pattern": {"type": t("string"), "enum": list(PATTERNS), "nullable": True},
+            "road_angle_deg": number(), "road_spacing_m": number(), "floors": number("integer"),
+            "season": {"type": t("string"), "enum": list(SEASONS), "nullable": True},
+            "hospitals": number("integer"), "police_stations": number("integer"), "schools": number("integer"),
+            "gym_parks": {"type": t("boolean"), "nullable": True},
+            "avoid_highways": {"type": t("boolean"), "nullable": True},
+            "placements": {
+                "type": t("array"),
+                "items": {
+                    "type": t("object"),
+                    "properties": {
+                        "facility": {"type": t("string"), "enum": list(BRUSHES)},
+                        "location": {"type": t("string"), "enum": list(PLACEMENT_RELATIONS)},
+                    },
+                    "required": ["facility", "location"],
+                },
+            },
+            "tradeoff_insight": {"type": t("string"), "nullable": True},
+        },
+    }
 
 
 @dataclass(frozen=True)
@@ -624,30 +795,60 @@ def _post_json(url: str, headers: dict, body: dict, timeout_s: float) -> dict:
         return json.loads(response.read(1_000_000))
 
 
-def _http_transport(config: LLMConfig, system_prompt: str, user_text: str) -> str:
-    """Structured-JSON request to the configured provider; returns the model's text."""
-    _check_base_url(config.base_url)
+def build_llm_request(config: LLMConfig, system_prompt: str, user_text: str) -> tuple[str, dict, dict]:
+    """``(url, headers, body)`` of the structured-JSON request for the configured provider (no network).
+
+    Gemini uses the native ``generateContent`` API with a strict ``response_schema``. OpenAI-compatible servers
+    keep ``json_object`` mode (the widest compatibility) and get the JSON schema as text in the system prompt.
+    The API key only ever appears in a header.
+    """
+    base = config.base_url.rstrip("/")
     if config.provider == "gemini":
         body = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_text}]}],
-            "generationConfig": {"temperature": 0, "maxOutputTokens": 400, "response_mime_type": "application/json"},
+            "generationConfig": {
+                "temperature": 0, "maxOutputTokens": LLM_MAX_OUTPUT_TOKENS,
+                "response_mime_type": "application/json", "response_schema": llm_response_schema(gemini=True),
+            },
         }
-        url = f"{config.base_url.rstrip('/')}/models/{config.model}:generateContent"
-        payload = _post_json(url, {"x-goog-api-key": config.api_key}, body, config.timeout_s)  # key in a header, not the URL
-        return payload["candidates"][0]["content"]["parts"][0]["text"]
+        return f"{base}/models/{config.model}:generateContent", {"x-goog-api-key": config.api_key}, body
+    schema_text = json.dumps(llm_response_schema(), separators=(",", ":"))
     body = {
         "model": config.model,
         "temperature": 0,
-        "max_tokens": 400,
+        "max_tokens": LLM_MAX_OUTPUT_TOKENS,
         "response_format": {"type": "json_object"},
-        "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_text}],
+        "messages": [{"role": "system", "content": f"{system_prompt}\nJSON schema of the reply: {schema_text}"},
+                     {"role": "user", "content": user_text}],
     }
-    payload = _post_json(
-        config.base_url.rstrip("/") + "/chat/completions", {"Authorization": f"Bearer {config.api_key}"}, body,
-        config.timeout_s,
-    )
+    return f"{base}/chat/completions", {"Authorization": f"Bearer {config.api_key}"}, body
+
+
+def _http_transport(config: LLMConfig, system_prompt: str, user_text: str) -> str:
+    """Send the structured-JSON request to the configured provider; returns the model's text."""
+    _check_base_url(config.base_url)
+    url, headers, body = build_llm_request(config, system_prompt, user_text)
+    payload = _post_json(url, headers, body, config.timeout_s)
+    if config.provider == "gemini":
+        return payload["candidates"][0]["content"]["parts"][0]["text"]
     return payload["choices"][0]["message"]["content"]
+
+
+def sanitize_insight(text: object) -> str:
+    """One plain sentence of at most ``MAX_INSIGHT_CHARS`` characters (no markup), or ``""``."""
+    if not isinstance(text, str):
+        return ""
+    clean = re.sub(r"[<>`*#]", "", text)
+    clean = " ".join(clean.split())
+    m = re.match(r"(.+?[.!?])(?:\s|$)", clean)
+    sentence = m.group(1) if m else clean
+    if len(sentence) > MAX_INSIGHT_CHARS:
+        sentence = sentence[: MAX_INSIGHT_CHARS - 1].rsplit(" ", 1)[0].rstrip(" ,;:-")
+        sentence = sentence.rstrip(".!?") + "."
+    if sentence and sentence[-1] not in ".!?":
+        sentence += "."
+    return sentence if re.search(r"[A-Za-z]", sentence) else ""
 
 
 def sanitize_llm_fields(raw: object) -> Extraction:
@@ -683,6 +884,17 @@ def sanitize_llm_fields(raw: object) -> Extraction:
     for key in ("gym_parks", "avoid_highways"):
         if isinstance(raw.get(key), bool):
             setattr(ext, key, raw[key])
+    items = raw.get("placements")
+    for item in items if isinstance(items, list) else []:
+        if len(ext.placements) >= MAX_PLACEMENTS:
+            break
+        if not isinstance(item, dict) or not isinstance(item.get("facility"), str) or not isinstance(item.get("location"), str):
+            continue
+        label = _fac_label(item["facility"])
+        relation = re.sub(r"[\s-]+", "_", item["location"].strip().lower())
+        if label in BRUSHES and relation in PLACEMENT_RELATIONS and (label, relation) not in ext.placements:
+            ext.placements.append((label, relation))
+    ext.insight = sanitize_insight(raw.get("tradeoff_insight"))
     return ext
 
 
@@ -699,11 +911,37 @@ def _state_summary(current_targets: dict | None) -> str:
     return json.dumps({k: cur[k] for k in DEFAULTS}, sort_keys=True)
 
 
+def _clean_history_text(value: object, limit: int) -> str:
+    text = re.sub(r"[<>\x00-\x1f]", " ", value if isinstance(value, str) else "")
+    text = " ".join(text.replace('"', "'").split())
+    return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
+
+
+def history_text(history: list[dict] | None) -> str:
+    """Prompt block for the last ``MAX_HISTORY`` requests (oldest first), or ``""``.
+
+    ``history`` items are ``{"prompt": str, "summary": str}``. Each line is sanitised and at most
+    ``HISTORY_LINE_CHARS`` characters, so earlier requests can never swamp the prompt.
+    """
+    items = [h for h in (history or []) if isinstance(h, dict)][-MAX_HISTORY:]
+    lines = []
+    for i, item in enumerate(items, start=1):
+        prefix = f'{i}) "'
+        prompt = _clean_history_text(item.get("prompt"), 140)
+        summary = _clean_history_text(item.get("summary"), 120) or "nothing"
+        line = f'{prefix}{prompt}" -> changed: {summary}'
+        lines.append(line if len(line) <= HISTORY_LINE_CHARS else line[: HISTORY_LINE_CHARS - 3] + "...")
+    return "RECENT REQUESTS (oldest first): " + " | ".join(lines) if lines else ""
+
+
 def extract_with_llm(
-    prompt_text: str, config: LLMConfig, transport: Transport | None = None, current_targets: dict | None = None
+    prompt_text: str, config: LLMConfig, transport: Transport | None = None, current_targets: dict | None = None,
+    history: list[dict] | None = None,
 ) -> Extraction:
     """Ask the model for the settings in a prompt (given the current settings). Raises on any failure."""
-    user = f"CURRENT settings: {_state_summary(current_targets)}\nREQUEST: {(prompt_text or '')[:MAX_PROMPT_CHARS]}"
+    block = history_text(history)
+    user = (f"CURRENT settings: {_state_summary(current_targets)}\n" + (block + "\n" if block else "")
+            + f"REQUEST: {(prompt_text or '')[:MAX_PROMPT_CHARS]}")
     reply = (transport or _http_transport)(config, _SYSTEM_PROMPT, user)
     return sanitize_llm_fields(_json_object(reply))
 
@@ -717,6 +955,8 @@ def merge_extractions(rules: Extraction, llm: Extraction) -> Extraction:
     merged.share_deltas = dict(rules.share_deltas)
     merged.civic = dict(rules.civic)
     merged.clamp_notes = dict(rules.clamp_notes)
+    merged.placements = list(rules.placements)
+    merged.insight = llm.insight or rules.insight
     pairs = [("population", "population"), ("pattern", "pattern"), ("angle", "angle"),
              ("spacing", "spacing"), ("floors", "floors"), ("season", "season"),
              ("gym_parks", "gym_parks"), ("avoid_highways", "avoid_highways")]
@@ -734,6 +974,10 @@ def merge_extractions(rules: Extraction, llm: Extraction) -> Extraction:
         if key not in merged.civic:
             merged.civic[key] = value
             merged.llm_fields.add("civic")
+    for pair in llm.placements:
+        if pair not in merged.placements and len(merged.placements) < MAX_PLACEMENTS:
+            merged.placements.append(pair)
+            merged.llm_fields.add("placements")
     return merged
 
 
@@ -862,6 +1106,104 @@ class ParseResult:
     mode: str = RULE_MODE  # RULE_MODE or LLM_MODE
     before_after: list = field(default_factory=list)  # (label, before, after) for each changed setting
     unrecognized: list = field(default_factory=list)  # plain notes on words that were not understood
+    placements: list = field(default_factory=list)  # {"brush", "relation", "label"} for each "X near Y" request
+    insight: str = ""  # one-sentence trade-off insight ("" when nothing changed)
+
+
+# ---- Trade-off insight -------------------------------------------------------------------------------------
+
+_SHARE_UP = {
+    "park_pct": "More park land cuts runoff and heat but takes land from housing, so residential capacity will fall.",
+    "residential_pct": "A bigger residential share adds homes and capacity but leaves less land for parks and jobs, so heat and runoff need watching.",
+    "commercial_pct": "More commercial land brings jobs and services closer but adds traffic and takes space from housing.",
+    "roads_pct": "A larger roads and utilities share improves access and drainage routes but uses land that could hold homes or green space.",
+}
+_SHARE_DOWN = {
+    "park_pct": "Less park land frees space for buildings but raises runoff and urban heat, so cooling and drainage will suffer.",
+    "residential_pct": "A smaller residential share frees land for other uses but lowers housing capacity for the target population.",
+    "commercial_pct": "Less commercial land leaves more room for homes and parks but residents will travel farther for jobs and shops.",
+    "roads_pct": "A smaller roads and utilities share saves land but may squeeze access, drainage and parking.",
+}
+_PLACEMENT_EFFECT = {
+    "center": "gives most residents short trips but uses prime central land",
+    "north": "serves that side best but leaves the opposite side with longer trips",
+    "south": "serves that side best but leaves the opposite side with longer trips",
+    "east": "serves that side best but leaves the opposite side with longer trips",
+    "west": "serves that side best but leaves the opposite side with longer trips",
+    "near_water": "adds an amenity and drainage buffer but needs care about flood risk",
+    "near_road": "improves access but exposes it to noise and air pollution",
+}
+_SEASON_INSIGHT = {
+    "monsoon": "Planning for monsoon puts drainage and flood risk first, which can mean more open land and less building area.",
+    "summer": "Planning for summer heat favors shade and green cover, which can mean fewer buildings on the same land.",
+    "winter": "Planning for winter sun favors spacing and orientation for sunlight, which can limit building height and density.",
+    "all": "The all-seasons view balances heat, rain and sun but hides how each season performs on its own.",
+}
+
+
+def local_insight(old_targets: dict | None, new_targets: dict, placements: list | None = None) -> str:
+    """Deterministic one-sentence planning trade-off for the most significant change ("" when nothing changed).
+
+    Priority: population, the largest land-use share move, building height, placements, civic counts, road
+    layout, season, then the park-gym and protection flags.
+    """
+    old = normalize_targets(old_targets)
+    new = normalize_targets(new_targets)
+    pop_old, pop_new = old["target_population"], new["target_population"]
+    if pop_new != pop_old:
+        if pop_new > pop_old:
+            return "More residents need more housing floor area, so check that roads, schools and hospitals keep up."
+        return "A smaller population eases pressure on housing and services but can leave new infrastructure under-used."
+    deltas = {k: new[k] - old[k] for k in SHARE_KEYS if new[k] != old[k]}
+    if deltas:
+        key = max(sorted(deltas), key=lambda k: abs(deltas[k]))
+        return (_SHARE_UP if deltas[key] > 0 else _SHARE_DOWN)[key]
+    floors_old = old["residential_floors"] + old["commercial_floors"]
+    floors_new = new["residential_floors"] + new["commercial_floors"]
+    if floors_new != floors_old:
+        if floors_new > floors_old:
+            return "Taller buildings fit more people on less land and free space for parks, but they cast longer shadows and raise street-level density."
+        return "Lower buildings feel more human-scaled and cast shorter shadows, but they need more land to house the same people."
+    if placements:
+        first = placements[0]
+        brush, relation = (first["brush"], first["relation"]) if isinstance(first, dict) else first
+        if brush == "No-Build Zone":
+            return f"Keeping land clear {relation_label(relation)} protects it from building but removes that land from development."
+        name = " ".join(w if w.isupper() else w.lower() for w in short_brush_name(brush).split())
+        return f"Putting the {name} {relation_label(relation)} {_PLACEMENT_EFFECT[relation]}."
+    civic_old = [old[k] for k in CIVIC_KEYS]
+    civic_new = [new[k] for k in CIVIC_KEYS]
+    if civic_new != civic_old:
+        if all(o > 0 for o in civic_old) and all(n >= o for n, o in zip(civic_new, civic_old)):
+            return "More civic facilities improve access to care, safety and schooling but take land and add running costs."
+        if all(n > 0 for n in civic_new) and all(n <= o for n, o in zip(civic_new, civic_old)) and all(o > 0 for o in civic_old):
+            return "Fewer civic facilities free land but residents will travel farther for care, safety and schooling."
+        return "Fixing the number of civic facilities gives direct control over access to services but replaces sizing by population."
+    if old["road_spacing_m"] != new["road_spacing_m"]:
+        if new["road_spacing_m"] > old["road_spacing_m"]:
+            return "Wider blocks leave more room for buildings and green space but lengthen walking trips between destinations."
+        return "Tighter blocks shorten walking trips and improve connectivity but add road area that eats into developable land."
+    if old["road_pattern"] != new["road_pattern"]:
+        if new["road_pattern"] == "offset_grid":
+            return "An offset grid slows traffic at junctions and improves safety but makes routes less direct."
+        return "A regular orthogonal grid keeps routes direct and easy to navigate but lets traffic cross junctions faster."
+    if old["road_angle_deg"] != new["road_angle_deg"]:
+        return "Rotating the grid changes sun and wind exposure for buildings and can lengthen or shorten routes along the main axes."
+    if old["season"] != new["season"]:
+        return _SEASON_INSIGHT[new["season"]]
+    if old["gym_parks"] != new["gym_parks"]:
+        if new["gym_parks"]:
+            return "Adding gyms and courts to parks encourages activity but uses part of the green space."
+        return "Dropping park gyms keeps more green cover but gives residents fewer places to exercise."
+    if old["avoid_highways"] != new["avoid_highways"]:
+        if new["avoid_highways"]:
+            return "Protecting highways and rivers cuts flood and noise risk but removes some land from development."
+        return "Ignoring highways and rivers frees land for buildings but exposes residents to flood, noise and traffic."
+    return ""
+
+
+def _placement_dicts(pairs: list[tuple[str, str]]) -> list[dict]:
+    return [{"brush": b, "relation": r, "label": placement_label(b, r)} for b, r in pairs]
 
 
 def parse_planning_prompt_ex(
@@ -870,26 +1212,35 @@ def parse_planning_prompt_ex(
     api_key: str | None = None,
     llm_config: LLMConfig | None = None,
     llm_transport: Transport | None = None,
+    history: list[dict] | None = None,
 ) -> ParseResult:
-    """Full result of parsing, including whether the optional model was used."""
+    """Full result of parsing, including whether the optional model was used.
+
+    ``history`` is the list of earlier requests ``{"prompt": str, "summary": str}``; only the last three are sent
+    to the model, so follow-ups such as "make it bigger" can be resolved. The rule parser ignores it.
+    """
     text = prompt_text if isinstance(prompt_text, str) else ""
     ext = extract_with_rules(text)
     llm_used, llm_error = False, None
     config = llm_config or (config_for_key(api_key.strip()) if api_key and api_key.strip() else None)
     if config is not None and text.strip():
         try:
-            ext = merge_extractions(ext, extract_with_llm(text, config, llm_transport, current_targets))
+            ext = merge_extractions(ext, extract_with_llm(text, config, llm_transport, current_targets, history))
             llm_used = True
         except urllib.error.HTTPError as exc:
             llm_error = f"AI parsing unavailable (HTTP {exc.code}); used the built-in parser."
         except Exception as exc:  # noqa: BLE001 - any failure falls back; never echo details (they may hold secrets)
             llm_error = f"AI parsing unavailable ({type(exc).__name__}); used the built-in parser."
     targets, changes = apply_extraction(current_targets, ext)
+    placements = _placement_dicts(ext.placements)
+    insight = (ext.insight if llm_used and ext.insight else "") or local_insight(current_targets, targets, placements)
     return ParseResult(
         targets, changes, ext.recognized(), llm_used, llm_error,
         mode=LLM_MODE if llm_used else RULE_MODE,
         before_after=before_after(current_targets, targets),
         unrecognized=unrecognized_notes(text),
+        placements=placements,
+        insight=insight,
     )
 
 
