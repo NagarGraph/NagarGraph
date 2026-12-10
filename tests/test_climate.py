@@ -201,3 +201,120 @@ def test_degenerate_inputs_do_not_crash():
         run("autumn")
     with pytest.raises(ValueError, match="empty"):
         evaluate_seasonal_performance(gpd.GeoDataFrame(geometry=[], crs=4326), None, None, None, None)
+
+
+# ---- v3.0-B: sun position and weather overlays ------------------------------------------------------------
+
+import math
+
+from core.climate import (
+    CANYON_SHADE_MIN,
+    HEAT_COOL_GREEN_PCT,
+    MAX_SHADOW_VECTORS,
+    PONDING_SHARE_MAX,
+    PONDING_SHARE_MIN,
+    SunPosition,
+    flood_ponding_zones,
+    heat_island_zones,
+    sun_position,
+    weather_overlay,
+    winter_shadows,
+)
+
+
+@pytest.fixture(scope="module")
+def base_layout():
+    """A realistic generated layout on the sample site: (site, nobuild, roads, parcels, buildings)."""
+    from pathlib import Path
+
+    from core.buildings import BuildingAssumptions
+    from core.scenarios import run_scenario
+    from core.validation import load_and_analyze
+
+    a = load_and_analyze(Path(__file__).resolve().parent.parent / "data" / "sample_site.geojson")
+    site = gpd.GeoDataFrame(geometry=[a.site], crs=4326)
+    nobuild = gpd.GeoDataFrame(geometry=a.no_build, crs=4326)
+    inputs = dict(pattern="orthogonal_grid", spacing_m=120, angle_deg=0, residential_pct=50, commercial_pct=15,
+                  park_pct=15, target_population=40_000, seed=42)
+    s = run_scenario(site, nobuild, "A", "t", inputs, BuildingAssumptions())
+    return site, nobuild, s.roads, s.parcels, s.buildings
+
+
+def test_sun_position_matches_the_solar_angle_formulas():
+    # equinox solar noon at the equator: sun straight overhead; summer solstice noon at the tropic of Cancer likewise
+    summer_tropic = sun_position("summer", 23.44)
+    assert summer_tropic.altitude_deg == pytest.approx(90.0, abs=0.1)
+    # winter solstice noon altitude = 90 - latitude - 23.44; the 15:30 sun used here is lower than that
+    noon_alt = 90 - 21.1 - 23.44
+    assert sun_position("winter", 21.1).altitude_deg < noon_alt
+    # afternoon sun is in the south-west for the northern hemisphere in winter
+    assert 180 < sun_position("winter", 21.1).azimuth_deg < 270
+    assert sun_position("monsoon", 21.1).azimuth_deg < 180  # morning sun, east of south
+    s = sun_position("winter", 21.1)
+    assert s.shadow_bearing_deg == pytest.approx((s.azimuth_deg + 180) % 360)
+    assert s.shadow_length_factor == pytest.approx(1 / math.tan(math.radians(s.altitude_deg)))
+
+
+def test_sun_never_drops_to_a_grazing_angle():
+    for lat in (-70, -45, 0, 45, 70):
+        for season in ("winter", "summer", "monsoon", "all"):
+            assert sun_position(season, lat).altitude_deg >= 6.0
+    assert isinstance(sun_position("all", 0), SunPosition)
+
+
+def test_flood_ponding_share_is_bounded_and_skips_parks(base_layout):
+    site, nobuild, roads, parcels, buildings = base_layout
+    flood = flood_ponding_zones(site, nobuild, roads, parcels, buildings)
+    n_built = int((parcels.land_use != "park").sum())
+    n = flood.parcel_id.nunique()
+    assert PONDING_SHARE_MIN * n_built - 1 <= n <= PONDING_SHARE_MAX * n_built + 1
+    assert set(flood.parcel_id) <= set(parcels[parcels.land_use != "park"].parcel_id)
+    assert flood.depth_cm.between(5, 30).all() and flood["rank"].min() == 1
+    assert flood_ponding_zones(site, nobuild, roads, parcels.iloc[0:0], buildings).empty
+
+
+def test_heat_zones_classify_cells_by_asphalt_and_green_cover(base_layout):
+    site, nobuild, roads, parcels, buildings = base_layout
+    heat = heat_island_zones(site, nobuild, roads, parcels, buildings)
+    assert set(heat.zone) <= {"hot", "warm", "cool"} and {"hot", "cool"} <= set(heat.zone)
+    assert (heat[heat.zone == "cool"].green_pct >= HEAT_COOL_GREEN_PCT).all()
+    assert heat[heat.zone == "hot"].heat_index.mean() > heat[heat.zone == "warm"].heat_index.mean()
+    assert heat.crs.to_epsg() == 4326 and heat.geometry.is_valid.all()
+    nothing = heat_island_zones(site, nobuild, roads, parcels.iloc[0:0], buildings.iloc[0:0])
+    assert set(nothing.zone) <= {"hot", "warm"}  # without parks there is nothing cool
+
+
+def test_winter_shadows_canyons_need_60_percent_shade(base_layout):
+    site, nobuild, roads, parcels, buildings = base_layout
+    ws = winter_shadows(site, roads, buildings)
+    assert len(ws.shadows) == len(buildings) and len(ws.vectors) == MAX_SHADOW_VECTORS
+    assert (ws.canyons.shade_pct >= 100 * CANYON_SHADE_MIN).all() and len(ws.canyons) > 0
+    # taller buildings throw longer shadows; vectors start at the roof centre
+    assert ws.shadows.shadow_len_m.corr(ws.shadows.height_m) > 0.99
+    # a flat sun-free layout has no shade at all
+    flat = buildings.assign(floors=1)
+    assert len(winter_shadows(site, roads, flat).canyons) < len(ws.canyons)
+    empty = winter_shadows(site, roads, buildings.iloc[0:0])
+    assert empty.shadows.empty and empty.canyons.empty and empty.vectors.empty
+
+
+def test_podium_raises_the_roof_for_shadows_and_the_winter_aspect_ratio(base_layout):
+    site, nobuild, roads, parcels, buildings = base_layout
+    raised = buildings.assign(podium_m=3.2)
+    plain = winter_shadows(site, roads, buildings).shadows.shadow_len_m.sum()
+    lifted = winter_shadows(site, roads, raised).shadows.shadow_len_m.sum()
+    assert lifted > plain
+    a = evaluate_seasonal_performance(site, nobuild, roads, parcels, buildings, "winter", road_spacing_m=120)
+    b = evaluate_seasonal_performance(site, nobuild, roads, parcels, raised, "winter", road_spacing_m=120)
+    assert b.metrics["avg_building_height_m"] == pytest.approx(a.metrics["avg_building_height_m"] + 3.2)
+
+
+def test_weather_overlay_summary_legend_and_season_handling(base_layout):
+    site, nobuild, roads, parcels, buildings = base_layout
+    assert weather_overlay("all", site, nobuild, roads, parcels, buildings) is None
+    for season in ("monsoon", "summer", "winter"):
+        o = weather_overlay(season, site, nobuild, roads, parcels, buildings)
+        assert o.season == season and o.legend and o.summary and o.sun.altitude_deg >= 6
+        assert all(len(color) == 4 for _, color in o.legend)
+    with pytest.raises(ValueError, match="Unknown season"):
+        weather_overlay("spring", site, nobuild, roads, parcels, buildings)

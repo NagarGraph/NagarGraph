@@ -9,15 +9,17 @@ import folium.plugins
 import geopandas as gpd
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from shapely.geometry import mapping
 from streamlit_folium import st_folium
+
+from core.archetypes import ARCHETYPE_LABELS, ARCHETYPE_SUMMARIES, ARCHETYPES, TOWER_FLOORS, normalize_archetype
 
 from core.buildings import (
     CONCEPTUAL_DISCLAIMER,
     FLOOR_HEIGHT_M,
     BuildingAssumptions,
     estimate_capacity,
-    generate_buildings,
 )
 from core.climate import (
     ASPECT_WARN,
@@ -27,9 +29,11 @@ from core.climate import (
     SEASON_LABELS,
     SEASON_TINTS,
     SEASONS,
+    OVERLAY_COLORS,
     TREE_STRIP_WIDTH_M,
     WATER_BUFFER_M,
     evaluate_all_seasons,
+    weather_overlay,
 )
 from core.env_api import fetch_climate, fetch_terrain, season_context
 from core.manual_edits import (
@@ -51,15 +55,16 @@ from core.parcels import (
     FACILITY_LABELS,
     FACILITY_TYPES,
     civic_summary,
-    generate_park_amenities,
-    generate_parcels,
     gym_area_m2,
 )
 from core.roads import PATTERNS, generate_road_network
 from core.scenarios import (
     BaseTargets,
+    archetype_metrics,
     comparison_csv,
     comparison_rows,
+    generate_archetype_suite,
+    generate_layout,
     generate_scenario_suite,
     layout_geojson,
     scenario_from_json,
@@ -74,10 +79,15 @@ from core.view3d import (
     GYM_COLOR,
     NOBUILD_LINE_COLOR,
     PARK_COLOR,
+    PODIUM_COLOR,
     RESIDENTIAL_COLOR,
     ROAD_COLOR,
+    SEASON_LIGHTING,
     SITE_LINE_COLOR,
+    STREET_TREE_CANOPY_COLORS,
+    BIOSWALE_COLOR,
     create_3d_deck,
+    deck_html,
 )
 
 SAMPLE_PATH = Path(__file__).parent / "data" / "sample_site.geojson"
@@ -108,13 +118,66 @@ LEGEND = [
     ("Public School", CIVIC_STYLE["school"][0]),
     ("Park gym & sports court", "#2563a8"),
     ("Manual pin (architect brush)", "#f59e0b"),
+    ("Transit hub", CIVIC_STYLE["transit"][0]),
+    ("Utility yard / STP", CIVIC_STYLE["utility"][0]),
+    ("Bioswale corridor", "#0d9488"),
     ("Arterial road", "#222222"),
     ("Secondary road", "#666666"),
 ]
 
 
+def rgba_css(color) -> str:
+    """``[r, g, b, a]`` (alpha 0-255) as a CSS colour."""
+    r, g, b, *a = color
+    return f"rgba({r},{g},{b},{(a[0] if a else 255) / 255:.2f})"
+
+
+def add_weather_2d(fmap, weather) -> None:
+    """Draw a season's weather overlay (see ``core.climate.weather_overlay``) on a folium map."""
+    colors = OVERLAY_COLORS
+
+    def area(gdf, name, color_for, tip):
+        if gdf is None or not len(gdf):
+            return
+        folium.GeoJson(
+            gdf.to_json(), name=name, tooltip=tip,
+            style_function=lambda f: {"stroke": False, "fillColor": _hex(color_for(f["properties"])),
+                                      "fillOpacity": color_for(f["properties"])[3] / 255},
+        ).add_to(fmap)
+
+    layers = weather.layers
+    if weather.season == "monsoon":
+        flood = layers.get("flood")
+        area(flood, "Flood ponding", lambda p: colors["flood_deep"] if float(p["depth_cm"]) >= 20 else colors["flood"],
+             folium.GeoJsonTooltip(fields=["depth_cm", "rank"], aliases=["Conceptual ponding depth (cm)", "Rank"])
+             if flood is not None and len(flood) else None)
+    elif weather.season == "summer":
+        heat = layers.get("heat")
+        area(heat, "Heat-island overlay", lambda p: colors[f"heat_{p['zone']}"],
+             folium.GeoJsonTooltip(fields=["zone", "heat_index", "asphalt_pct", "green_pct"],
+                                   aliases=["Zone", "Heat index", "Asphalt %", "Green %"])
+             if heat is not None and len(heat) else None)
+    elif weather.season == "winter":
+        shadows, canyons, vectors = (layers.get(k) for k in ("shadows", "canyons", "vectors"))
+        area(shadows, "Winter shadows", lambda p: colors["shadow"],
+             folium.GeoJsonTooltip(fields=["height_m", "shadow_len_m"], aliases=["Building height (m)", "Shadow length (m)"])
+             if shadows is not None and len(shadows) else None)
+        if canyons is not None and len(canyons):
+            folium.GeoJson(
+                canyons.to_json(), name="Shaded street canyons",
+                tooltip=folium.GeoJsonTooltip(fields=["shade_pct"], aliases=["Street in shadow (%)"]),
+                style_function=lambda _: {"color": _hex(colors["canyon"]), "weight": 5, "opacity": 0.95},
+            ).add_to(fmap)
+        if vectors is not None and len(vectors):
+            folium.GeoJson(
+                vectors.to_json(), name="Sun rays (shadow vectors)",
+                tooltip=folium.GeoJsonTooltip(fields=["height_m", "shadow_len_m"], aliases=["Roof height (m)", "Shadow reaches (m)"]),
+                style_function=lambda _: {"color": _hex(colors["sun_vector"]), "weight": 1.5, "dashArray": "4 3"},
+            ).add_to(fmap)
+
+
 def build_map(site_geom, no_build_geoms, roads, parcels, buildings, legend=True, season="all", auto_nobuild=None,
-              amenities=None, pins=None, pending_boundary=None, draw=None):
+              amenities=None, pins=None, pending_boundary=None, draw=None, weather=None):
     """Folium map with consistent land-use styling, framed on the site (or the layers)."""
     if site_geom is not None:
         minx, miny, maxx, maxy = site_geom.bounds
@@ -161,14 +224,16 @@ def build_map(site_geom, no_build_geoms, roads, parcels, buildings, legend=True,
             ("tree_cluster", {"color": "#14532d", "weight": 0.5, "fillColor": "#15803d", "fillOpacity": 0.7}),
             ("path", {"color": "#d6be96", "weight": 2, "opacity": 0.95}),
             ("gym_court", {"color": "#ffffff", "weight": 1, "fillColor": "#2563a8", "fillOpacity": 0.95}),
+            ("bioswale", {"color": "#0f766e", "weight": 1, "fillColor": "#0d9488", "fillOpacity": 0.9}),
         ):
             subset = amenities[amenities["zone"] == zone]
             if len(subset):
                 folium.GeoJson(
                     subset[["zone", "geometry"]].__geo_interface__,
-                    name={"tree_cluster": "Tree clusters", "path": "Walking paths", "gym_court": "Gym & sports court"}[zone],
+                    name={"tree_cluster": "Tree clusters", "path": "Walking paths", "gym_court": "Gym & sports court",
+                          "bioswale": "Bioswale corridor"}[zone],
                     tooltip={"tree_cluster": "Tree cluster", "path": "Walking path",
-                             "gym_court": "Open-Air Gym & Sports Court"}[zone],
+                             "gym_court": "Open-Air Gym & Sports Court", "bioswale": "Bioswale park corridor"}[zone],
                     style_function=lambda _, st_=style: st_,
                 ).add_to(fmap)
     if buildings is not None and len(buildings):
@@ -191,6 +256,8 @@ def build_map(site_geom, no_build_geoms, roads, parcels, buildings, legend=True,
                     "fillColor": CIVIC_STYLE[f["properties"]["facility_type"]][0],
                 },
             ).add_to(fmap)
+    if weather is not None:
+        add_weather_2d(fmap, weather)
     # No-build zones drawn last so they stay visible over parcels.
     for zone in no_build_geoms:
         folium.GeoJson(
@@ -229,6 +296,7 @@ def build_map(site_geom, no_build_geoms, roads, parcels, buildings, legend=True,
             edit_options={"edit": False, "remove": True},
         ).add_to(fmap)
     if legend:
+        entries = list(LEGEND) + ([(f"Weather: {n}", rgba_css(c)) for n, c in weather.legend] if weather else [])
         legend_html = (
             '<div style="position:fixed;bottom:20px;left:20px;z-index:9999;'
             "background-color:rgba(255,255,255,0.95);color:#111111;"
@@ -237,7 +305,7 @@ def build_map(site_geom, no_build_geoms, roads, parcels, buildings, legend=True,
             + "".join(
                 f'<span style="display:inline-block;width:12px;height:12px;background:{c};'
                 f'margin-right:6px;vertical-align:middle;"></span>{name}<br>'
-                for name, c in LEGEND
+                for name, c in entries
             )
             + "</div>"
         )
@@ -285,6 +353,37 @@ div[data-testid="stForm"] { border: none; padding: 0; }
 div[data-testid="stAlert"] { border-radius: 12px; }
 div[data-testid="stExpander"] { border-radius: 12px; }
 iframe { border-radius: 14px; border: 1px solid #1e293b; }
+/* live weather: the marker element sits just before a map and flags it; the map's container gets an overlay */
+[data-testid="stElementContainer"]:has(.ng-weather-marker) { display: none; }
+[data-testid="stElementContainer"]:has(.ng-weather-marker) + [data-testid="stElementContainer"] { position: relative; }
+[data-testid="stElementContainer"]:has(.ng-weather-marker) + [data-testid="stElementContainer"]::after {
+  content: ""; position: absolute; inset: 0; z-index: 5; pointer-events: none; border-radius: 14px; }
+[data-testid="stElementContainer"]:has(.ng-w-monsoon) + [data-testid="stElementContainer"]::after {
+  opacity: 0.5;
+  background-image:
+    repeating-linear-gradient(104deg, rgba(190,214,255,0) 0, rgba(190,214,255,0) 9px, rgba(190,214,255,.75) 10px, rgba(190,214,255,0) 11px),
+    repeating-linear-gradient(104deg, rgba(150,184,240,0) 0, rgba(150,184,240,0) 17px, rgba(150,184,240,.6) 18px, rgba(150,184,240,0) 19px),
+    linear-gradient(180deg, rgba(71,85,105,.35), rgba(71,85,105,0) 55%);
+  background-size: 90px 160px, 140px 210px, 100% 100%;
+  animation: ng-rain 0.55s linear infinite; }
+[data-testid="stElementContainer"]:has(.ng-w-summer) + [data-testid="stElementContainer"]::after {
+  background: radial-gradient(ellipse at 80% 0%, rgba(255,214,120,.28), rgba(255,160,60,0) 60%);
+  animation: ng-haze 5s ease-in-out infinite alternate; }
+[data-testid="stElementContainer"]:has(.ng-w-winter) + [data-testid="stElementContainer"]::after {
+  background: linear-gradient(105deg, rgba(255,190,112,.22), rgba(255,190,112,0) 55%); }
+@keyframes ng-rain { from { background-position: 0 0, 0 0, 0 0; } to { background-position: -36px 160px, -52px 210px, 0 0; } }
+@keyframes ng-haze { from { opacity: .45; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { [data-testid="stElementContainer"]::after { animation: none !important; } }
+/* weather banner above the map */
+.ng-weather-banner { display: flex; align-items: center; gap: .7rem; margin: 0 0 .45rem 0; padding: .5rem .85rem;
+  border-radius: 12px; border: 1px solid #1e293b; font-size: .85rem; color: #e2e8f0; position: relative; overflow: hidden; }
+.ng-weather-banner b { color: #f8fafc; }
+.ng-weather-banner.ng-w-monsoon { background-color: #12203a; background-image:
+  repeating-linear-gradient(104deg, rgba(190,214,255,0) 0, rgba(190,214,255,0) 9px, rgba(190,214,255,.45) 10px, rgba(190,214,255,0) 11px);
+  background-size: 90px 160px; animation: ng-rain 0.55s linear infinite; }
+.ng-weather-banner.ng-w-summer { background: linear-gradient(90deg, #3b2a0f, #1f2a44); }
+.ng-weather-banner.ng-w-winter { background: linear-gradient(90deg, #2a2438, #1a2540); }
+@media (prefers-reduced-motion: reduce) { .ng-weather-banner { animation: none !important; } }
 </style>
 """
 st.markdown(STUDIO_CSS, unsafe_allow_html=True)
@@ -526,6 +625,16 @@ with st.sidebar.expander("2. Road Grid & Zoning", expanded=True):
     )
 
 with st.sidebar.expander("3. Civic & Engineering Scenarios", expanded=False):
+    st.markdown("**Masterplan archetype**")
+    archetype_label = st.selectbox(
+        "Masterplan archetype", [ARCHETYPE_LABELS[a] for a in ARCHETYPES], key="w_archetype",
+        label_visibility="collapsed",
+        help="Balanced Grid is the standard layout. TOD builds 8-12 floor mixed-use towers around a transit hub. "
+             "Sponge-City widens the riparian green buffer, adds bioswales and raises residential blocks on a podium. "
+             "Compare all three in the Scenario Comparison tab.",
+    )
+    archetype = normalize_archetype(archetype_label)
+    st.caption(ARCHETYPE_SUMMARIES[archetype])
     st.markdown("**Civic facilities**")
     st.caption("0 means automatic: 1 hospital per 25,000, 1 police station per 30,000 and 1 school per 12,000 people.")
     civic_hospitals = st.number_input("Hospitals / health centers", 0, 50, 0, key="w_civic_hospitals")
@@ -602,7 +711,8 @@ def cached_climate(lat: float, lon: float):
 
 
 @st.cache_data(show_spinner=False)
-def cached_suite(site_json, nobuild_json, base_args, assumption_args, civic_args=(0, 0, 0, True), pins=()):
+def cached_suite(site_json, nobuild_json, base_args, assumption_args, civic_args=(0, 0, 0, True), pins=(),
+                 archetype="balanced", mode="grid"):
     site = gpd.GeoDataFrame.from_features(json.loads(site_json)["features"], crs=4326)
     nobuild = (
         gpd.GeoDataFrame.from_features(json.loads(nobuild_json)["features"], crs=4326)
@@ -611,8 +721,8 @@ def cached_suite(site_json, nobuild_json, base_args, assumption_args, civic_args
     )
     base = BaseTargets(*base_args, assumptions=BuildingAssumptions(*assumption_args),
                        hospitals=civic_args[0], police=civic_args[1], schools=civic_args[2], gym_parks=civic_args[3],
-                       pins=tuple(pins))
-    return generate_scenario_suite(site, nobuild, base)
+                       pins=tuple(pins), archetype=archetype)
+    return generate_archetype_suite(site, nobuild, base) if mode == "archetypes" else generate_scenario_suite(site, nobuild, base)
 
 
 EXAMPLE_GEOJSON = """{
@@ -673,20 +783,71 @@ def _hex(rgba):
     return "#{:02x}{:02x}{:02x}".format(*rgba[:3])
 
 
+SEASON_HEADLINES = {
+    "monsoon": ("🌧️", "Monsoon: heavy rain"),
+    "summer": ("☀️", "Summer: peak heat"),
+    "winter": ("❄️", "Winter: low sun"),
+}
+
+
+def compute_weather(site_gdf, nobuild_gdf, roads, parcels, buildings, season):
+    """The season's weather overlay, or ``None`` for All Seasons, no parcels, or if it cannot be built."""
+    if season == "all" or parcels is None or not len(parcels):
+        return None
+    try:
+        return weather_overlay(season, site_gdf, nobuild_gdf, roads, parcels, buildings)
+    except Exception:  # an overlay is decoration: never let it take the map down
+        return None
+
+
+def show_html_frame(html: str, height: int) -> None:
+    """Embed generated HTML (our own pydeck page) in a frame: ``st.iframe`` where available, else the older helper."""
+    if hasattr(st, "iframe"):
+        st.iframe(html, height=height)
+    else:
+        components.html(html, height=height, scrolling=False)
+
+
+def render_weather_banner(season, weather) -> None:
+    """Banner above the map plus the marker that makes the map frame carry the animated weather overlay."""
+    if weather is None:
+        return
+    icon, title = SEASON_HEADLINES[season]
+    mood = SEASON_LIGHTING[season]["mood"]
+    st.markdown(
+        f'<div class="ng-weather-banner ng-w-{season}"><span style="font-size:1.25rem">{icon}</span>'
+        f"<span><b>{title}.</b> {weather.summary} Lighting: {mood.lower()}.</span></div>",
+        unsafe_allow_html=True,
+    )
+    st.markdown(f'<div class="ng-weather-marker ng-w-{season}"></div>', unsafe_allow_html=True)
+
+
 def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, buildings, height=PUBLIC_MAP_HEIGHT, suffix="",
                     season="all", amenities=None, pins=None, editable=False):
     """2D / 3D toggle above the map, plus camera presets for the 3D view.
 
     With ``editable`` the 2D map carries the draw tools (polygon: new site boundary, marker: architect pin).
+    With a season selected, the map carries that season's live weather overlay (flood ponding, heat zones or winter
+    shadows) and a banner; monsoon also gets an animated rain overlay on the map frame.
     """
     cam_key = f"{prefix}_camera"
     st.session_state.setdefault(cam_key, "oblique")
     view = st.radio("Map view", ["2D Map", "3D City & Street View"], horizontal=True, key=f"{prefix}_view_mode")
+    weather = compute_weather(site_gdf, nobuild_gdf, roads, parcels, buildings, season)
+    realistic = False
+    if view != "2D Map":
+        realistic = st.checkbox(
+            "Realistic sun & shadows (beta)", key=f"{prefix}_realistic",
+            help="Adds a deck.gl LightingEffect: a directional sun at the season's angle with real shadows and an "
+                 "ambient fill. Streamlit's built-in 3D chart cannot draw it, so this renders in pydeck's own viewer, "
+                 "which loads its scripts from the internet. The default view uses material and colour lighting.",
+        )
+    render_weather_banner(season, weather)
     if view == "2D Map":
         fmap = build_map(manual_analysis.site, manual_analysis.no_build, roads, parcels, buildings, season=season,
                          auto_nobuild=auto_gdf, amenities=amenities, pins=pins,
                          pending_boundary=ss.get("pending_boundary") if editable else None,
-                         draw="full" if editable else None)
+                         draw="full" if editable else None, weather=weather)
         if season != "all":
             st.caption(f"Season view: {SEASON_LABELS[season]}. The basemap is lightly tinted to match.")
         out = st_folium(
@@ -713,25 +874,34 @@ def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, bui
     try:
         deck = create_3d_deck(
             site_gdf, manual_nobuild_gdf, roads, parcels, buildings, camera_preset=preset, season=season,
-            auto_nobuild_gdf=auto_gdf, amenities_gdf=amenities,
+            auto_nobuild_gdf=auto_gdf, amenities_gdf=amenities, weather=weather, show_weather=weather is not None,
+            effects=realistic,
         )
     except Exception as exc:  # shown as guidance, not a stack trace
         st.error(f"The 3D view could not be built ({type(exc).__name__}: {exc}). The 2D map is still available.")
         return
-    st.pydeck_chart(deck, height=height, key=f"{prefix}_deck_{preset}{suffix}")
+    if realistic:
+        show_html_frame(deck_html(deck), height)
+    else:
+        st.pydeck_chart(deck, height=height, key=f"{prefix}_deck_{preset}{suffix}")
     chips = [
         ("Residential", _hex(RESIDENTIAL_COLOR)),
         ("Commercial", _hex(COMMERCIAL_COLOR)),
         ("Park / open space", _hex(PARK_COLOR)),
         ("Roads", _hex(ROAD_COLOR)),
+        ("Street trees", _hex(STREET_TREE_CANOPY_COLORS[1])),
         ("Hospital", _hex(CIVIC_COLORS["hospital"][0])),
         ("Police station", _hex(CIVIC_COLORS["police"][0])),
         ("School", _hex(CIVIC_COLORS["school"][0])),
+        ("Transit hub", _hex(CIVIC_COLORS["transit"][0])),
+        ("Utility yard / STP", _hex(CIVIC_COLORS["utility"][0])),
+        ("Flood podium", _hex(PODIUM_COLOR)),
+        ("Bioswale corridor", _hex(BIOSWALE_COLOR)),
         ("Park gym & court", _hex(GYM_COLOR)),
         ("No-build zone", _hex(NOBUILD_LINE_COLOR)),
         ("Existing highway / river (OSM)", _hex(AUTO_NOBUILD_FILL_COLOR)),
         ("Site boundary", _hex(SITE_LINE_COLOR)),
-    ]
+    ] + ([(name, _hex(color)) for name, color in weather.legend] if weather else [])
     st.markdown(
         " &nbsp; ".join(
             f'<span style="display:inline-block;width:12px;height:12px;background:{c};'
@@ -741,10 +911,12 @@ def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, bui
         unsafe_allow_html=True,
     )
     if season != "all":
-        st.caption(f"Season view: {SEASON_LABELS[season]}. The basemap is lightly tinted to match.")
+        st.caption(f"Season view: {SEASON_LABELS[season]}. The basemap is lightly tinted to match. "
+                   f"Lighting: {SEASON_LIGHTING[season]['mood'].lower()}.")
     st.caption(
         f"{CAMERA_HELP[preset]} Drag to pan, right-drag (or Ctrl + drag) to rotate and tilt, scroll to zoom. "
-        f"Building height = floors × {FLOOR_HEIGHT_M:g} m. Hover for details. Trees in parks are illustrative, not a planting plan. "
+        f"Building height = floors × {FLOOR_HEIGHT_M:g} m; buildings of 5+ floors carry rooftop parapets and plant "
+        "boxes. Hover for details. Trees are illustrative, not a planting plan. "
         "Basemap tiles need an internet connection."
     )
 
@@ -839,6 +1011,26 @@ def render_assumptions_panel():
 - **Infeasible target**: the upper bound is net developable area × coverage × residential floors ×
   efficiency ÷ net area per household × household size. A target above it triggers an "infeasible" alert.
 
+#### Masterplan archetypes
+- **Balanced Grid** is the standard layout. **Transit-Oriented Development**: a transit hub (yours, or the arterial parcel
+  nearest the centre) anchors the plan. A parcel's closeness to the core is 1 at the hub falling to 0 at 300 m (at least 0.5
+  on the main arterial); from 0.35 it gets an 8 to 12 floor mixed-use tower. Near green space the height is capped: where
+  10% or less of the 60 m around a parcel is park or water nothing changes, at 25% or more it is 2-floor low-rise, and
+  the cap falls evenly in between.
+- **Sponge-City**: every parcel within 40 m of water is kept as park (the park target rises to cover it, so it is not
+  a land-use deviation), a 4 m bioswale corridor follows the middle of that buffer (or the long axis of large parks when
+  there is no water), and residential buildings stand on a 3.2 m flood podium (it raises the roof, not the floor area).
+
+#### Live weather and lighting
+- Monsoon shows the lowest-lying parcels as flood ponding. Without elevation data "low-lying" is a ranking: nearness to
+  the water (or site edge) plus paved share; the share that ponds is 0.4 x impervious ratio, between 5% and 30%.
+- Summer shows a local heat map (40 m cells, same formula as the heat-island index) with hot asphalt cells against cool park cells.
+- Winter shows each building's shadow (its footprint swept along the shadow direction, length = height / tan(sun altitude)),
+  street segments with at least 60% of their right-of-way in shadow as shaded canyons, and sun rays from the tallest roofs.
+  The sun is a textbook solar-angle formula for 15:30 solar time at the winter solstice (about 22 degrees high at 21 N).
+- These are visual aids, not hydrology, thermal or solar simulations. Lighting changes the 3D material and colour grade per
+  season; the optional *Realistic sun & shadows (beta)* view adds a deck.gl directional sun with shadows.
+
 #### Net FSI / FAR
 - **Net FSI / FAR** = total gross floor area of every building (residential, commercial and civic) ÷ net
   developable area. It is a conceptual density figure, not a bylaw FAR (which is usually per plot).
@@ -915,11 +1107,25 @@ def render_env_context():
 
 def render_comparison(analysis, site_gdf, nobuild_gdf):
     st.subheader("Scenario Comparison")
-    st.caption(
-        "A uses your sidebar settings. B rotates the grid by +30° and tightens spacing by 20%. "
-        "C switches to the offset grid, widens spacing by 15% and adds 5 points to park "
-        "(trimming residential and commercial proportionally)."
+    compare_mode = st.radio(
+        "Compare", ["Road-grid variants (A / B / C)", "Masterplan archetypes"], horizontal=True, key="w_compare_mode",
+        help="Grid variants change the road grid of the archetype picked in the sidebar. Masterplan archetypes keep "
+             "your grid and shares and compare Balanced Grid, TOD and Sponge-City side by side.",
     )
+    by_archetype = compare_mode == "Masterplan archetypes"
+    if by_archetype:
+        st.caption(
+            "A is the Balanced Grid, B is Transit-Oriented Development (8-12 floor towers around a transit hub, "
+            "tapering to 2-floor low-rise near parks and water) and C is Sponge-City (40 m riparian green buffer, "
+            "bioswale corridors and raised residential podiums). All three use your sidebar road grid, land-use "
+            "shares and target population."
+        )
+    else:
+        st.caption(
+            f"A uses your sidebar settings ({ARCHETYPE_LABELS[archetype]}). B rotates the grid by +30° and tightens "
+            "spacing by 20%. C switches to the offset grid, widens spacing by 15% and adds 5 points to park "
+            "(trimming residential and commercial proportionally)."
+        )
     base_args = (
         float(road_spacing), float(road_angle), road_pattern,
         float(residential), float(commercial), float(green), int(target_population),
@@ -936,6 +1142,7 @@ def render_comparison(analysis, site_gdf, nobuild_gdf):
                 base_args, assumption_args,
                 (int(civic_hospitals), int(civic_police), int(civic_schools), bool(gym_parks)),
                 tuple((p["lon"], p["lat"], p["brush"]) for p in pins),
+                archetype, "archetypes" if by_archetype else "grid",
             )
     except Exception as exc:  # shown as guidance, not a stack trace
         st.error(
@@ -964,7 +1171,8 @@ def render_comparison(analysis, site_gdf, nobuild_gdf):
             with col:
                 st.markdown(f"**{s.scenario_id}: {s.name}**")
                 fmap = build_map(manual_analysis.site, manual_analysis.no_build, s.roads, s.parcels, s.buildings, legend=False,
-                                season=season, auto_nobuild=auto_gdf, amenities=s.amenities)
+                                season=season, auto_nobuild=auto_gdf, amenities=s.amenities,
+                                weather=compute_weather(site_gdf, nobuild_gdf, s.roads, s.parcels, s.buildings, season))
                 st_folium(fmap, height=420, use_container_width=True, returned_objects=[], key=f"cmp_map_{s.scenario_id}")
         st.caption("Select a single scenario above to explore it in 3D.")
     else:
@@ -1181,7 +1389,7 @@ if use_env:
 # ---- Generate the single scenario ----------------------------------------------------------------------
 locked_result = locked_footprints(pins, site_gdf, nobuild_gdf)  # user-placed structures, fixed before anything else
 pin_messages = pin_messages + locked_result.warnings
-parcels = buildings = capacity = metrics = seasonal = amenities = None
+parcels = buildings = capacity = metrics = seasonal = amenities = layout = None
 try:
     with st.spinner("Generating road network..."):
         roads, road_warning = generate_road_network(
@@ -1189,16 +1397,18 @@ try:
         )
     if shares_ok:
         with st.spinner("Generating parcels, buildings and metrics..."):
-            parcels = generate_parcels(
-                site_gdf, nobuild_gdf, roads, residential, commercial, green, target_population=int(target_population),
-                civic_counts=civic_counts, locked=locked_result.gdf,
+            layout = generate_layout(
+                site_gdf, nobuild_gdf, roads,
+                {"residential_pct": residential, "commercial_pct": commercial, "park_pct": green,
+                 "target_population": int(target_population), "archetype": archetype, "gym_parks": gym_parks,
+                 "civic_hospitals": civic_counts["hospital"], "civic_police": civic_counts["police"],
+                 "civic_schools": civic_counts["school"]},
+                assumptions, locked_result.gdf,
             )
-            amenities = generate_park_amenities(parcels if gym_parks else None)
-            buildings = generate_buildings(parcels, assumptions)
+            parcels, amenities, buildings = layout.parcels, layout.amenities, layout.buildings
             capacity = estimate_capacity(buildings, assumptions)
             metrics = evaluate_scenario(
-                site_gdf, nobuild_gdf, roads, parcels, buildings,
-                {"residential": residential, "commercial": commercial, "park": green},
+                site_gdf, nobuild_gdf, roads, parcels, buildings, layout.targets,
                 int(target_population), capacity, assumptions, civic_counts=civic_counts,
             )
             seasonal = evaluate_all_seasons(
@@ -1262,6 +1472,19 @@ def render_far_breakdown() -> None:
     total = {k: (round(sum(r[k] for r in rows), 3) if k != "Use" else "Total") for k in rows[0]}
     st.dataframe(pd.DataFrame(rows + [total]), hide_index=True, width="stretch")
     st.caption(f"Net developable area {net / 10_000:,.2f} ha. Net FSI / FAR = total gross floor area / net developable area.")
+    if layout is not None:
+        st.subheader(f"Masterplan archetype: {ARCHETYPE_LABELS[archetype]}")
+        st.caption(ARCHETYPE_SUMMARIES[archetype])
+        am = archetype_metrics(buildings, parcels, amenities, layout.riparian_m)
+        a1, a2, a3, a4 = st.columns(4)
+        a1.metric("Tallest building", f"{am['max_floors']} floors", help=f"{am['max_floors'] * FLOOR_HEIGHT_M:.1f} m at {FLOOR_HEIGHT_M:g} m per floor")
+        a2.metric(f"Towers ({TOWER_FLOORS}+ floors)", am["tower_buildings"])
+        a3.metric("Low-rise (2 floors or fewer)", am["lowrise_buildings"])
+        a4.metric("Transit hubs", am["transit_hubs"])
+        b1, b2, b3 = st.columns(3)
+        b1.metric("Riparian green buffer", f"{am['riparian_buffer_m']:g} m", help="Parcels this close to water are kept as park (Sponge-City).")
+        b2.metric("Bioswale corridor", f"{am['bioswale_length_m']:,.0f} m")
+        b3.metric("Residential blocks on flood podium", am["podium_buildings"])
 
 
 # ---- The three tabs --------------------------------------------------------------------------------------

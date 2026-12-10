@@ -55,8 +55,9 @@ def test_deck_has_expected_layers_in_draw_order(world):
     assert all(isinstance(layer, pdk.Layer) for layer in deck.layers)
     ids = [layer.id for layer in deck.layers]
     assert ids == ["site-boundary", "parcels-ground", "parks", "park-paths", "park-gym", "park-gym-lines",
-                   "no-build", "no-build-border", "roads", "road-centerlines", "tree-trunks", "tree-canopies",
-                   "civic-buildings", "buildings"]
+                   "no-build", "water-sheen", "no-build-border", "roads", "road-centerlines", "tree-trunks",
+                   "tree-canopies", "street-tree-trunks", "street-tree-canopies", "roof-parapets", "roof-mechanical",
+                   "civic-roof-details", "civic-buildings", "buildings"]
     assert ids[-1] == "buildings"  # extruded buildings are drawn last, on top
     json.loads(deck.to_json())  # the whole deck serialises
 
@@ -362,7 +363,7 @@ def test_unit_strings_reach_the_browser_as_literals_not_expressions(world):
     for layer in spec["layers"]:  # no accessor may point at a bare unit word or a colour name
         for key, value in layer.items():
             if isinstance(value, str) and value.startswith("@@="):
-                assert value[3:] in {"polygon", "path", "fill_color", "line_color", "elevation", "width", "color", "position", "height"}, (
+                assert value[3:] in {"polygon", "path", "fill_color", "line_color", "elevation", "width", "color", "position", "height", "radius"}, (
                     layer["id"], key, value)
 
 
@@ -426,3 +427,352 @@ def test_deck_without_amenities_or_civic_still_builds(world):
     ids = [layer.id for layer in deck.layers]
     assert not {"park-gym", "park-paths", "civic-buildings"} & set(ids)
     json.loads(deck.to_json())
+
+
+# ---- v3.0-B: season lighting, architectural detail and live weather overlays ----------------------------
+
+import math
+
+from shapely.geometry import Point, shape
+from shapely.ops import unary_union
+
+from core.archetypes import PODIUM_M
+from core.climate import OVERLAY_COLORS, sun_position, weather_overlay
+from core.view3d import (
+    CIVIC_COLORS,
+    GLOSSY_WATER_MATERIAL,
+    MAX_STREET_TREES,
+    ROOF_DETAIL_MIN_FLOORS,
+    SEASON_LIGHTING,
+    STREET_TREE_OFFSET_M,
+    STREET_TREE_ROAD_CLEAR_M,
+    deck_html,
+    grade_color,
+    lighting_effect,
+    lighting_for,
+    street_tree_positions,
+)
+
+LAT = 21.1045  # the sample site
+
+
+def deck_for(world, **kwargs):
+    site, nobuild, s = world
+    return create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings, amenities_gdf=s.amenities, **kwargs)
+
+
+@pytest.fixture(scope="module")
+def tod_world(world):
+    from core.scenarios import generate_archetype_suite
+
+    site, nobuild, _ = world
+    base = BaseTargets(spacing_m=120, angle_deg=0, pattern="orthogonal_grid", residential_pct=50, commercial_pct=15,
+                       park_pct=15, target_population=40_000)
+    return site, nobuild, generate_archetype_suite(site, nobuild, base)
+
+
+# -- lighting
+
+def test_winter_sun_is_low_and_golden_summer_high_and_monsoon_cool_and_diffuse():
+    winter, summer, monsoon = (lighting_for(s, LAT) for s in ("winter", "summer", "monsoon"))
+    assert 10 <= winter["sun"].altitude_deg <= 35  # low-angle sun, long shadows
+    assert summer["sun"].altitude_deg > 70  # high sun, short shadows
+    assert winter["sun"].shadow_length_factor > 2.0 > summer["sun"].shadow_length_factor
+    w, s, m = winter["sun_color"], summer["sun_color"], monsoon["sun_color"]
+    assert w[0] > w[2] + 60  # golden: much more red than blue
+    assert s[2] >= 230  # near-white
+    assert m[2] > m[0] and monsoon["ambient_intensity"] > winter["ambient_intensity"]  # cool, ambient-dominated
+    assert summer["sun_intensity"] > winter["sun_intensity"] > monsoon["sun_intensity"]
+    assert monsoon["shadows"] is False and winter["shadows"] is summer["shadows"] is True
+
+
+def test_sun_direction_points_down_and_away_from_the_sun():
+    for season in ("winter", "summer", "monsoon", "all"):
+        cfg = lighting_for(season, LAT)
+        east, north, up = cfg["direction"]
+        assert up < 0  # light travels towards the ground
+        assert math.isclose(math.sqrt(east**2 + north**2 + up**2), 1.0, abs_tol=1e-3)
+        az = math.radians(cfg["sun"].azimuth_deg)  # the light travels the way the sun is NOT
+        assert east * math.sin(az) + north * math.cos(az) < 0.0 + 1e-9
+    assert -math.degrees(math.asin(lighting_for("winter", LAT)["direction"][2])) == pytest.approx(
+        sun_position("winter", LAT).altitude_deg, abs=0.1)
+
+
+def test_southern_hemisphere_mirrors_the_seasons():
+    assert sun_position("winter", -33.9).azimuth_deg > 270 or sun_position("winter", -33.9).azimuth_deg < 90  # sun in the north
+    assert sun_position("winter", -33.9).altitude_deg < sun_position("summer", -33.9).altitude_deg
+
+
+def test_lighting_effect_is_an_ambient_plus_directional_sun_spec():
+    spec = lighting_effect("winter", LAT)
+    assert spec["@@type"] == "LightingEffect"
+    assert spec["ambientLight"]["@@type"] == "AmbientLight"
+    sun = spec["sunLight"]
+    assert sun["@@type"] == "DirectionalLight" and sun["shadow"] is True and sun["_shadow"] is True
+    assert len(sun["direction"]) == 3 and sun["direction"][2] < 0
+    assert lighting_effect("monsoon", LAT)["sunLight"]["shadow"] is False
+    with pytest.raises(ValueError, match="Unknown season"):
+        lighting_effect("autumn")
+
+
+def test_effects_attach_only_on_request_and_survive_serialisation(world):
+    plain = json.loads(deck_for(world, season="winter").to_json())
+    assert "effects" not in plain  # st.pydeck_chart cannot build a LightingEffect, so the default deck has none
+    spec = json.loads(deck_for(world, season="winter", effects=True).to_json())
+    assert spec["effects"][0]["@@type"] == "LightingEffect"
+    assert spec["effects"][0]["sunLight"]["color"] == SEASON_LIGHTING["winter"]["sun_color"]
+    html = deck_html(deck_for(world, season="summer", effects=True))
+    assert "LightingEffect" in html and "<html" in html.lower()
+
+
+def test_building_material_and_colours_follow_the_season(world):
+    mats = {s: layers_by_id(deck_for(world, season=s))["buildings"].material for s in ("all", "winter", "summer", "monsoon")}
+    assert mats["all"] == BUILDING_MATERIAL_ALL
+    assert mats["winter"]["ambient"] < mats["summer"]["ambient"] < mats["monsoon"]["ambient"]
+    assert mats["monsoon"]["shininess"] < mats["summer"]["shininess"]
+    for season, material in mats.items():
+        assert material == SEASON_LIGHTING[season]["material"]
+    fills = {s: layers_by_id(deck_for(world, season=s))["buildings"].data[0]["fill_color"] for s in ("all", "winter", "monsoon")}
+    assert fills["all"] == RESIDENTIAL_COLOR or fills["all"] == COMMERCIAL_COLOR
+    ratio = lambda c: c[0] / c[2]  # red / blue
+    assert ratio(fills["winter"]) > ratio(fills["all"]) > ratio(fills["monsoon"])  # golden > neutral > cool
+    assert grade_color([100, 200, 250, 255], [2.0, 1.0, 1.1]) == [200, 200, 255, 255]  # clamped, alpha kept
+
+
+BUILDING_MATERIAL_ALL = {"ambient": 0.35, "diffuse": 0.7, "shininess": 40, "specularColor": [70, 70, 80]}
+
+
+# -- architectural detail
+
+def test_rooftop_caps_only_on_buildings_of_five_floors_or_more(tod_world):
+    site, nobuild, suite = tod_world
+    for s in suite:
+        layers = layers_by_id(create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings, amenities_gdf=s.amenities))
+        tall = s.buildings[s.buildings.floors >= ROOF_DETAIL_MIN_FLOORS]
+        assert ROOF_DETAIL_MIN_FLOORS == 5
+        if len(tall) == 0:
+            assert "roof-parapets" not in layers
+            continue
+        assert len(layers["roof-parapets"].data) >= len(tall) and len(layers["roof-mechanical"].data) >= len(tall)
+    tod = layers_by_id(create_3d_deck(site, nobuild, suite[1].roads, suite[1].parcels, suite[1].buildings))
+    low = suite[1].buildings[suite[1].buildings.floors < 5]
+    assert len(low) > 0
+    # roofs stand exactly on top of their building: base z = floors x 3.2 m
+    roof_heights = {round(pt[2], 2) for rec in tod["roof-parapets"].data for ring in rec["polygon"] for pt in ring}
+    assert roof_heights <= {round(f * 3.2, 2) for f in suite[1].buildings.floors.unique()}
+    assert min(roof_heights) >= 5 * 3.2 - 1e-6  # nothing on a 4-floor roof
+    assert {r["elevation"] for r in tod["roof-parapets"].data} == {1.1}
+    assert {r["elevation"] for r in tod["roof-mechanical"].data} == {2.6}
+
+
+def test_no_roof_layers_for_low_rise_only_decks(world):
+    site, nobuild, s = world
+    low = s.buildings[s.buildings.floors < 5]
+    ids = [l.id for l in create_3d_deck(site, nobuild, s.roads, s.parcels, low).layers]
+    assert "roof-parapets" not in ids and "roof-mechanical" not in ids
+
+
+def test_street_trees_line_the_arterials_and_keep_junctions_clear(world):
+    site, nobuild, s = world
+    layers = layers_by_id(deck_for(world))
+    trunks, canopies = layers["street-tree-trunks"], layers["street-tree-canopies"]
+    assert 0 < len(trunks.data) <= MAX_STREET_TREES and len(canopies.data) == len(trunks.data)
+    assert {r["position"][2] for r in trunks.data} == {0.0}  # planted at street level
+    utm = site.estimate_utm_crs()
+    roads_m = s.roads.to_crs(utm)
+    centre = unary_union(list(roads_m.geometry))
+    arterial = unary_union(list(roads_m[roads_m.road_class == "arterial"].geometry))
+    site_m = site.to_crs(utm).geometry.iloc[0]
+    trees = gpd.GeoSeries([Point(*r["position"][:2]) for r in trunks.data], crs=4326).to_crs(utm)
+    for t in trees:
+        assert site_m.contains(t)
+        assert t.distance(centre) >= STREET_TREE_ROAD_CLEAR_M - 0.05  # clear of every road, junctions included
+        assert t.distance(arterial) <= STREET_TREE_OFFSET_M + 0.5  # and on an avenue
+    assert street_tree_positions(None, site, nobuild, utm) == []
+
+
+def test_street_trees_are_deterministic_and_capped(world):
+    site, nobuild, s = world
+    utm = site.estimate_utm_crs()
+    a = street_tree_positions(s.roads, site, nobuild, utm)
+    assert a == street_tree_positions(s.roads, site, nobuild, utm)
+    assert len(a) <= MAX_STREET_TREES
+
+
+def test_new_civil_structures_have_distinct_colours_and_heights(world):
+    site, nobuild, _ = world
+    base = dict(pattern="orthogonal_grid", spacing_m=120, angle_deg=30, residential_pct=50, commercial_pct=15,
+                park_pct=15, target_population=40_000, seed=42,
+                manual_pins=[{"lon": 79.0085, "lat": 21.1065, "brush": "Transit Hub"},
+                             {"lon": 79.0015, "lat": 21.1075, "brush": "Utility Yard / STP"}])
+    s = run_scenario(site, nobuild, "A", "pins", base, BuildingAssumptions())
+    layers = layers_by_id(create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings, amenities_gdf=s.amenities))
+    civic = {r["facility_type"]: r for r in layers["civic-buildings"].data}
+    assert {"hospital", "police", "school", "transit", "utility"} <= set(civic)
+    fills = {t: tuple(r["fill_color"]) for t, r in civic.items()}
+    assert len(set(fills.values())) == 5  # five facility types, five colours
+    heights = {t: r["elevation"] for t, r in civic.items()}
+    assert heights["hospital"] > heights["school"] > heights["transit"] > heights["utility"] > 0
+    assert heights["transit"] == pytest.approx(2 * 3.2) and heights["utility"] == pytest.approx(3.2)
+    assert tuple(civic["transit"]["fill_color"]) == tuple(CIVIC_COLORS["transit"][0])
+    roof = layers["civic-roof-details"]
+    assert len(roof.data) >= 5 and {tuple(r["color"]) for r in roof.data} >= {(255, 255, 255, 255), (212, 175, 55, 255)}
+    assert CIVIC_TYPE_ALIASES == {"transit_hub": "transit", "utility_stp": "utility"}
+
+
+from core.view3d import CIVIC_TYPE_ALIASES  # noqa: E402
+
+
+def test_water_is_glossy_and_translucent_with_a_sheen_layer(world):
+    layers = layers_by_id(deck_for(world))
+    water = layers["no-build"]
+    assert water.material == GLOSSY_WATER_MATERIAL and water.material["shininess"] >= 100
+    assert water.get_fill_color[3] < 255  # translucent
+    sheen = layers["water-sheen"]
+    assert sheen.material == GLOSSY_WATER_MATERIAL and sheen.get_fill_color[3] < water.get_fill_color[3]
+    assert {r["elevation"] for r in sheen.data} == {0.3}
+    ids = [l.id for l in deck_for(world).layers]
+    assert ids.index("no-build") < ids.index("water-sheen") < ids.index("no-build-border")
+
+
+def test_podium_blocks_stand_on_a_slab(tod_world):
+    site, nobuild, suite = tod_world
+    sponge = suite[2]
+    layers = layers_by_id(create_3d_deck(site, nobuild, sponge.roads, sponge.parcels, sponge.buildings,
+                                         amenities_gdf=sponge.amenities))
+    assert {r["elevation"] for r in layers["building-podiums"].data} == {PODIUM_M}
+    assert len(layers["building-podiums"].data) == int((sponge.buildings.podium_m > 0).sum())
+    res = [r for r in layers["buildings"].data if r["land_use"] == "residential"]
+    assert res and all({pt[2] for pt in r["polygon"][0]} == {PODIUM_M} for r in res)  # lifted onto the podium
+    assert all("flood podium" in r["tooltip"] for r in res)
+    com = [r for r in layers["buildings"].data if r["land_use"] == "commercial"]
+    assert com and all({(pt[2] if len(pt) > 2 else 0.0) for pt in r["polygon"][0]} == {0.0} for r in com)  # on the ground
+    assert "bioswales" in layers and all(r["elevation"] == 0.7 for r in layers["bioswales"].data)
+    assert "building-podiums" not in layers_by_id(create_3d_deck(site, nobuild, suite[0].roads, suite[0].parcels,
+                                                                 suite[0].buildings))
+
+
+# -- live weather overlays
+
+def test_monsoon_flood_ponding_is_translucent_blue_on_low_lying_parcels(world):
+    site, nobuild, s = world
+    layers = layers_by_id(deck_for(world, season="monsoon"))
+    flood = layers["flood-ponding"]
+    assert flood.get_fill_color == "@@=fill_color" and flood.pickable is True
+    for rec in flood.data:
+        r, g, b, a = rec["fill_color"]
+        assert b > r and b > g and 80 <= a <= 200  # translucent blue
+        assert "Flood ponding" in rec["tooltip"]
+    ids = [l.id for l in deck_for(world, season="monsoon").layers]
+    assert ids.index("roads") < ids.index("flood-ponding") < ids.index("buildings")
+    # the ponding parcels are the ones nearest the water, not parks
+    overlay = weather_overlay("monsoon", site, nobuild, s.roads, s.parcels, s.buildings)
+    flooded = set(overlay.layers["flood"]["parcel_id"])
+    utm = site.estimate_utm_crs()
+    water = unary_union(list(nobuild.to_crs(utm).geometry))
+    parcels = s.parcels.to_crs(utm)
+    built = parcels[parcels.land_use != "park"]
+    dist = {int(p.parcel_id): p.geometry.distance(water) for p in built.itertuples()}
+    assert flooded <= set(dist)  # never a park
+    assert sum(dist[i] for i in flooded) / len(flooded) < sum(dist.values()) / len(dist)  # lower-lying than average
+
+
+def test_more_permeable_layouts_pond_less(tod_world):
+    site, nobuild, suite = tod_world
+    counts = {s.scenario_id: weather_overlay("monsoon", site, nobuild, s.roads, s.parcels, s.buildings)
+              for s in suite}
+    assert all(len(o.layers["flood"]) > 0 for o in counts.values())
+    green = run_scenario(site, nobuild, "G", "green", dict(pattern="orthogonal_grid", spacing_m=120, angle_deg=0,
+                         residential_pct=30, commercial_pct=5, park_pct=45, target_population=20_000, seed=42),
+                         BuildingAssumptions())
+    grey = run_scenario(site, nobuild, "H", "grey", dict(pattern="orthogonal_grid", spacing_m=120, angle_deg=0,
+                        residential_pct=70, commercial_pct=25, park_pct=5, target_population=60_000, seed=42),
+                        BuildingAssumptions())
+    n_green = weather_overlay("monsoon", site, nobuild, green.roads, green.parcels, green.buildings).layers["flood"].parcel_id.nunique()
+    n_grey = weather_overlay("monsoon", site, nobuild, grey.roads, grey.parcels, grey.buildings).layers["flood"].parcel_id.nunique()
+    assert n_green < n_grey
+
+
+def test_summer_heat_overlay_separates_hot_asphalt_from_cool_parks(world):
+    site, nobuild, s = world
+    layer = layers_by_id(deck_for(world, season="summer"))["heat-overlay"]
+    zones = {}
+    for rec in layer.data:
+        zones.setdefault(rec["tooltip"].split(":")[0], []).append(rec["fill_color"])
+    assert {"Hot asphalt zone", "Cool green microclimate"} <= set(zones)
+    hot, cool = zones["Hot asphalt zone"][0], zones["Cool green microclimate"][0]
+    assert hot == OVERLAY_COLORS["heat_hot"] and cool == OVERLAY_COLORS["heat_cool"]
+    assert hot[0] > hot[2] and cool[1] > cool[0]  # red-ish versus teal
+    heat = weather_overlay("summer", site, nobuild, s.roads, s.parcels, s.buildings).layers["heat"]
+    assert heat[heat.zone == "hot"].asphalt_pct.mean() > heat[heat.zone == "cool"].asphalt_pct.mean()
+    assert heat[heat.zone == "cool"].green_pct.min() >= 40
+    utm = site.estimate_utm_crs()
+    parks = unary_union(list(s.parcels[s.parcels.land_use == "park"].to_crs(utm).geometry))
+    cool_cells = heat[heat.zone == "cool"].to_crs(utm)
+    assert cool_cells.geometry.intersection(parks).area.sum() > 0.35 * cool_cells.geometry.area.sum()
+
+
+def test_winter_shadows_fall_away_from_the_sun_and_are_long(world):
+    site, nobuild, s = world
+    overlay = weather_overlay("winter", site, nobuild, s.roads, s.parcels, s.buildings)
+    sun = overlay.sun
+    assert sun.altitude_deg < 35
+    shadows, vectors = overlay.layers["shadows"], overlay.layers["vectors"]
+    assert len(shadows) == len(s.buildings) and 0 < len(vectors) <= 80
+    utm = site.estimate_utm_crs()
+    bsh = s.buildings.set_index("building_id").to_crs(utm)
+    sh = shadows.set_index("building_id").to_crs(utm)
+    expected = math.radians(sun.shadow_bearing_deg)
+    for bid in list(sh.index)[:25]:
+        b, shadow = bsh.loc[bid], sh.loc[bid]
+        length = float(shadow.height_m) * sun.shadow_length_factor
+        assert shadow.shadow_len_m == pytest.approx(length, abs=0.02)
+        dx = shadow.geometry.centroid.x - b.geometry.centroid.x
+        dy = shadow.geometry.centroid.y - b.geometry.centroid.y
+        assert dx * math.sin(expected) + dy * math.cos(expected) > 0  # displaced the way shadows fall
+        assert length > 2.0 * float(shadow.height_m)  # low sun: shadow more than twice the height
+    ranked = list(vectors.height_m)
+    assert ranked == sorted(ranked, reverse=True)  # tallest buildings first
+
+
+def test_winter_layers_in_the_deck_and_shaded_canyons(world):
+    layers = layers_by_id(deck_for(world, season="winter"))
+    assert {"winter-shadows", "shaded-canyons", "shadow-vectors"} <= set(layers)
+    assert layers["winter-shadows"].get_fill_color == OVERLAY_COLORS["shadow"]
+    assert OVERLAY_COLORS["shadow"][3] < 128  # translucent
+    canyons = layers["shaded-canyons"]
+    assert len(canyons.data) > 0 and all(float(r["tooltip"].split("%")[0].split(",")[-1]) >= 60 for r in canyons.data)
+    vec = layers["shadow-vectors"].data[0]["path"]
+    assert vec[0][2] > vec[1][2] and vec[1][2] < 1.0  # roof height down to the ground at the shadow tip
+    json.loads(deck_for(world, season="winter").to_json())
+
+
+def test_each_season_gets_only_its_own_overlay_and_all_gets_none(world):
+    own = {"monsoon": "flood-ponding", "summer": "heat-overlay", "winter": "winter-shadows"}
+    every = set(own.values()) | {"shaded-canyons", "shadow-vectors"}
+    for season, layer_id in own.items():
+        ids = {l.id for l in deck_for(world, season=season).layers}
+        assert layer_id in ids and (every - {layer_id, "shaded-canyons", "shadow-vectors"}).isdisjoint(ids)
+    assert every.isdisjoint({l.id for l in deck_for(world, season="all").layers})
+    assert every.isdisjoint({l.id for l in deck_for(world, season="winter", show_weather=False).layers})
+    reused = weather_overlay("summer", *[world[0], world[1], world[2].roads, world[2].parcels, world[2].buildings])
+    ids = {l.id for l in deck_for(world, season="summer", weather=reused).layers}
+    assert "heat-overlay" in ids
+
+
+def test_weather_overlay_rejects_unknown_seasons_and_all_is_none(world):
+    site, nobuild, s = world
+    assert weather_overlay("all", site, nobuild, s.roads, s.parcels, s.buildings) is None
+    with pytest.raises(ValueError, match="Unknown season"):
+        weather_overlay("autumn", site, nobuild, s.roads, s.parcels, s.buildings)
+
+
+def test_decks_with_every_season_and_archetype_serialise(tod_world):
+    site, nobuild, suite = tod_world
+    for s in suite:
+        for season in ("all", "monsoon", "summer", "winter"):
+            deck = create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings, season=season,
+                                  amenities_gdf=s.amenities, effects=season != "all")
+            ids = [l.id for l in deck.layers]
+            assert ids[-1] == "buildings"
+            json.loads(deck.to_json())

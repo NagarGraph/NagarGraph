@@ -7,6 +7,22 @@ from dataclasses import dataclass, field
 
 import geopandas as gpd
 
+import pandas as pd
+
+from core.archetypes import (
+    ARCHETYPE_LABELS,
+    ARCHETYPE_SUMMARIES,
+    ARCHETYPES,
+    TOWER_FLOORS,
+    BIOSWALE_WIDTH_M,
+    SPONGE_RIPARIAN_M,
+    bioswale_corridors,
+    building_rules,
+    ensure_transit_hub,
+    normalize_archetype,
+    riparian_buffer_m,
+    riparian_park_share,
+)
 from core.climate import SEASON_LABELS, SEASONS, evaluate_all_seasons, flatten_seasonal
 from core.buildings import (
     CONCEPTUAL_DISCLAIMER,
@@ -46,6 +62,10 @@ class BaseTargets:
     schools: int = 0
     gym_parks: bool = True
     pins: tuple = ()  # manual architect pins as (lon, lat, brush) tuples
+    archetype: str = "balanced"  # masterplan archetype: balanced | tod | sponge (see core.archetypes)
+
+    def __post_init__(self) -> None:
+        normalize_archetype(self.archetype)  # fail early on a typo
 
 
 def _civic_counts(inputs: dict) -> dict[str, int]:
@@ -150,6 +170,7 @@ def derive_inputs(base: BaseTargets) -> list[tuple[str, str, dict]]:
         civic_hospitals=int(base.hospitals), civic_police=int(base.police), civic_schools=int(base.schools),
         gym_parks=bool(base.gym_parks),
         manual_pins=[{"lon": p[0], "lat": p[1], "brush": p[2]} for p in base.pins],
+        archetype=normalize_archetype(base.archetype),
     )
     a = dict(common, pattern=base.pattern, spacing_m=base.spacing_m, angle_deg=base.angle_deg)
     b = dict(
@@ -175,6 +196,81 @@ def derive_inputs(base: BaseTargets) -> list[tuple[str, str, dict]]:
     ]
 
 
+@dataclass
+class Layout:
+    """Parcels, park amenities and buildings of one scenario, plus the land-use targets to judge them against."""
+
+    parcels: gpd.GeoDataFrame
+    amenities: gpd.GeoDataFrame
+    buildings: gpd.GeoDataFrame
+    targets: dict  # residential / commercial / park percentages (park raised to cover a riparian buffer)
+    riparian_m: float
+
+
+def generate_layout(
+    site_gdf: gpd.GeoDataFrame,
+    nobuild_gdf: gpd.GeoDataFrame | None,
+    roads: gpd.GeoDataFrame,
+    inputs: dict,
+    assumptions: BuildingAssumptions,
+    locked: gpd.GeoDataFrame | None = None,
+) -> Layout:
+    """Parcels, amenities and buildings for ``inputs`` on a given road network, with the masterplan archetype applied.
+
+    ``inputs["archetype"]`` is ``balanced`` (the standard layout), ``tod`` (transit hub, 8-12 floor towers tapering
+    to 2-floor low-rise near parks and water) or ``sponge`` (40 m riparian green buffer, bioswale corridors, raised
+    residential podiums). Shared by ``run_scenario`` and the app's single-scenario view.
+    """
+    archetype = normalize_archetype(inputs.get("archetype"))
+    band = riparian_buffer_m(archetype)
+    parcels = generate_parcels(
+        site_gdf, nobuild_gdf, roads,
+        inputs["residential_pct"], inputs["commercial_pct"], inputs["park_pct"],
+        target_population=inputs["target_population"], civic_counts=_civic_counts(inputs), locked=locked,
+        riparian_green_m=band,
+    )
+    if archetype == "tod":
+        parcels = ensure_transit_hub(parcels, roads, site_gdf, nobuild_gdf)
+    amenities = generate_park_amenities(parcels) if inputs.get("gym_parks", True) else generate_park_amenities(None)
+    if archetype == "sponge":
+        swales = bioswale_corridors(parcels, site_gdf, nobuild_gdf)
+        if len(swales):
+            amenities = pd.concat([amenities, swales], ignore_index=True) if len(amenities) else swales
+            amenities = gpd.GeoDataFrame(amenities, geometry="geometry", crs=4326)
+    rules = building_rules(archetype, parcels, roads, site_gdf, nobuild_gdf, assumptions)
+    buildings = generate_buildings(parcels, assumptions, rules.floors, rules.podium_m)
+    # The riparian buffer is deliberate green: the park target rises to cover it instead of flagging a deviation.
+    targets = {"residential": inputs["residential_pct"], "commercial": inputs["commercial_pct"], "park": inputs["park_pct"]}
+    forced = riparian_park_share(parcels, site_gdf, nobuild_gdf, band)
+    total_t = sum(targets.values())
+    if forced > 0 and total_t > 0 and forced > targets["park"] / total_t:
+        rest = total_t - targets["park"]
+        targets = {"park": 100.0 * forced,
+                   **{k: (100.0 * (1.0 - forced) * targets[k] / rest if rest > 0 else 0.0) for k in ("residential", "commercial")}}
+    return Layout(parcels, amenities, buildings, targets, band)
+
+
+def archetype_metrics(buildings: gpd.GeoDataFrame, parcels: gpd.GeoDataFrame, amenities: gpd.GeoDataFrame | None,
+                      riparian_m: float) -> dict:
+    """Numbers that show what a masterplan archetype did (identical keys for every scenario)."""
+    floors = buildings["floors"].astype(float) if len(buildings) else pd.Series(dtype=float)
+    built = buildings[buildings["land_use"].isin(["residential", "commercial"])] if len(buildings) else buildings
+    swale_len = 0.0
+    if amenities is not None and len(amenities) and (amenities["zone"] == "bioswale").any():
+        swale_len = float(amenities.loc[amenities["zone"] == "bioswale", "area_m2"].sum()) / BIOSWALE_WIDTH_M
+    hubs = int((parcels["facility_type"] == "transit").sum()) if len(parcels) and "facility_type" in parcels.columns else 0
+    return {
+        "max_floors": int(floors.max()) if len(floors) else 0,
+        "avg_floors": float(floors.mean()) if len(floors) else 0.0,
+        "tower_buildings": int((built["floors"] >= TOWER_FLOORS).sum()) if len(built) else 0,
+        "lowrise_buildings": int((built["floors"] <= 2).sum()) if len(built) else 0,
+        "podium_buildings": int((buildings["podium_m"] > 0).sum()) if len(buildings) and "podium_m" in buildings.columns else 0,
+        "riparian_buffer_m": float(riparian_m),
+        "bioswale_length_m": round(swale_len, 1),
+        "transit_hubs": hubs,
+    }
+
+
 def run_scenario(
     site_gdf: gpd.GeoDataFrame,
     nobuild_gdf: gpd.GeoDataFrame | None,
@@ -190,17 +286,11 @@ def run_scenario(
         site_gdf, with_obstacles(nobuild_gdf, locked), inputs["spacing_m"], inputs["angle_deg"], inputs["pattern"],
         inputs["seed"],
     )
-    parcels = generate_parcels(
-        site_gdf, nobuild_gdf, roads,
-        inputs["residential_pct"], inputs["commercial_pct"], inputs["park_pct"],
-        target_population=inputs["target_population"], civic_counts=_civic_counts(inputs), locked=locked,
-    )
-    amenities = generate_park_amenities(parcels) if inputs.get("gym_parks", True) else generate_park_amenities(None)
-    buildings = generate_buildings(parcels, assumptions)
+    layout = generate_layout(site_gdf, nobuild_gdf, roads, inputs, assumptions, locked)
+    parcels, amenities, buildings, band = layout.parcels, layout.amenities, layout.buildings, layout.riparian_m
     capacity = estimate_capacity(buildings, assumptions)
     metrics = evaluate_scenario(
-        site_gdf, nobuild_gdf, roads, parcels, buildings,
-        {"residential": inputs["residential_pct"], "commercial": inputs["commercial_pct"], "park": inputs["park_pct"]},
+        site_gdf, nobuild_gdf, roads, parcels, buildings, layout.targets,
         inputs["target_population"], capacity, assumptions, civic_counts=_civic_counts(inputs),
     )
     seasonal = evaluate_all_seasons(
@@ -210,6 +300,7 @@ def run_scenario(
     flat.update(flatten_seasonal(seasonal))
     flat.update(flatten_civic(parcels, amenities, inputs["target_population"], _civic_counts(inputs)))
     flat["floor_area_ratio"] = floor_area_ratio(buildings, metrics.net_developable_area_m2)
+    flat.update(archetype_metrics(buildings, parcels, amenities, band))
     return Scenario(
         scenario_id=scenario_id,
         name=name,
@@ -226,6 +317,23 @@ def run_scenario(
         seasonal_assumptions=seasonal["monsoon"].assumptions_dict,
         amenities=amenities,
     )
+
+
+def generate_archetype_suite(
+    site_gdf: gpd.GeoDataFrame, nobuild_gdf: gpd.GeoDataFrame | None, base_targets: BaseTargets
+) -> list[Scenario]:
+    """The three masterplan archetypes side by side, all on the same road grid, land-use shares and population.
+
+    Scenario A is the Balanced Grid, B Transit-Oriented Development and C Sponge-City (Flood-Resilient).
+    """
+    from dataclasses import replace
+
+    suite = []
+    for sid, archetype in zip("ABC", ARCHETYPES):
+        base = replace(base_targets, archetype=archetype)
+        inputs = derive_inputs(base)[0][2]  # the baseline road variant, with this archetype applied
+        suite.append(run_scenario(site_gdf, nobuild_gdf, sid, ARCHETYPE_LABELS[archetype], inputs, base.assumptions))
+    return suite
 
 
 def generate_scenario_suite(
@@ -406,6 +514,8 @@ def comparison_rows(suite: list[Scenario], season: str = "all") -> list[tuple[st
         return section, label, [fn(s.metrics, s.inputs) for s in suite]
 
     rows = [
+        row("Inputs", "Masterplan archetype",
+            lambda m, i: ARCHETYPE_LABELS.get(normalize_archetype(i.get("archetype")), "Balanced Grid")),
         row("Inputs", "Road pattern", lambda m, i: str(i["pattern"])),
         row("Inputs", "Road spacing (m)", lambda m, i: f"{i['spacing_m']:g}"),
         row("Inputs", "Road angle (deg)", lambda m, i: f"{i['angle_deg']:g}"),
@@ -469,6 +579,18 @@ def comparison_rows(suite: list[Scenario], season: str = "all") -> list[tuple[st
                     lambda m, i: f"{m.get('floor_area_ratio', 0.0):.2f}"))
     rows.append(row("Civic facilities & park amenities", "Park gym & court area (m2)",
                     lambda m, i: f"{m.get('park_gym_area_m2', 0.0):,.0f}"))
+    rows += [
+        row("Masterplan archetype effects", "Tallest building (floors)", lambda m, i: str(m.get("max_floors", 0))),
+        row("Masterplan archetype effects", f"Towers ({TOWER_FLOORS}+ floors)", lambda m, i: str(m.get("tower_buildings", 0))),
+        row("Masterplan archetype effects", "Low-rise (2 floors or fewer)", lambda m, i: str(m.get("lowrise_buildings", 0))),
+        row("Masterplan archetype effects", "Transit hubs", lambda m, i: str(m.get("transit_hubs", 0))),
+        row("Masterplan archetype effects", "Riparian green buffer (m)",
+            lambda m, i: f"{m.get('riparian_buffer_m', 0.0):g}"),
+        row("Masterplan archetype effects", "Bioswale corridor length (m)",
+            lambda m, i: f"{m.get('bioswale_length_m', 0.0):,.0f}"),
+        row("Masterplan archetype effects", "Residential blocks on flood podium",
+            lambda m, i: str(m.get("podium_buildings", 0))),
+    ]
     rows.append(row("Alerts", "Warnings raised", lambda m, i: str(m["warning_count"])))
     for name in SEASONS if season == "all" else (season,):
         for label, key, fmt in SEASON_ROWS[name]:

@@ -112,6 +112,22 @@ with a four-number KPI strip (Est. Population, Net FSI / FAR, Green Coverage, Cl
 - Each pin is a **locked** footprint centred on the click. Roads and blocks are generated around it, its land use and
   floors are never changed, and no procedural building overlaps it (`core/manual_edits.py`).
 
+## Masterplan archetypes, season lighting and live weather (v3.0-B)
+
+- **Archetypes** (sidebar accordion 3, or compared side by side in the Scenario Comparison tab):
+  *Balanced Grid* (standard), *Transit-Oriented Development* (8-12 floor mixed-use towers around a transit hub, tapering to
+  2-floor low-rise beside parks and water) and *Sponge-City (Flood-Resilient)* (40 m riparian green buffer, bioswale
+  corridors, residential blocks raised on a 3.2 m podium). Code: `core/archetypes.py`, wired in `core/scenarios.py`.
+- **3D detail** (`core/view3d.py`): rooftop parapets and plant boxes on buildings of 5+ floors, civic roof features, street
+  trees along the arterials, glossy translucent water, flood podiums and bioswales.
+- **Season lighting:** winter is a low golden sun with long shadows, summer a high bright sun, monsoon a diffused cool light.
+  Material and colour grading work in every renderer. A deck.gl `LightingEffect` (ambient light plus a directional sun with
+  shadows) is attached with `create_3d_deck(..., effects=True)`; Streamlit's built-in chart cannot draw it, so the app
+  offers it as *Realistic sun & shadows (beta)* in pydeck's own viewer (needs internet).
+- **Live weather overlays** (2D and 3D, `core/climate.py`): monsoon flood ponding on the lowest-lying parcels plus an animated
+  rain banner, summer heat-island cells (hot asphalt vs cool parks), winter shadows, shaded street canyons and sun rays.
+  All are conceptual visual aids, not simulations.
+
 ## Metrics at a glance
 
 | Metric | Definition |
@@ -129,6 +145,7 @@ The same text is available inside the app under **Assumptions, Formulas & Limita
 
 ```
 app.py                      Streamlit app (single scenario and scenario comparison)
+core/archetypes.py          Balanced / TOD / Sponge-City masterplan archetypes
 core/manual_edits.py        Architect brushes, locked pin footprints, drawn-boundary helpers
 core/validation.py          GeoJSON loading, validation, clipping, net area
 core/roads.py               Road network patterns and clipping

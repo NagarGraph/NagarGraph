@@ -350,3 +350,117 @@ def test_draw_on_map_shows_a_blank_canvas_then_use_drawn_boundary_switches_the_s
     assert "pending_boundary" not in at.session_state
     assert kpis(at)  # the drawn site was analysed
     assert at.radio(key="w_site_source").value == "Draw on map"
+
+
+# ---- v3.0-B: archetypes and live weather ----------------------------------------------------------------
+
+ARCHETYPES_UI = ["Balanced Grid", "Transit-Oriented Development (TOD)", "Sponge-City (Flood-Resilient)"]
+
+
+def banners(at):
+    return [m.value for m in at.markdown if m.value.startswith('<div class="ng-weather-banner')]
+
+
+def markers(at):
+    return [m.value for m in at.markdown if m.value.startswith('<div class="ng-weather-marker')]
+
+
+def go_3d(at, prefix="single"):
+    at.radio(key=f"{prefix}_view_mode").set_value("3D City & Street View").run()
+    return at
+
+
+def test_archetype_picker_lives_in_the_third_accordion_and_changes_the_layout():
+    at = run_app()
+    box = at.selectbox(key="w_archetype")
+    assert box.options == ARCHETYPES_UI and box.value == "Balanced Grid"
+    base = kpis(at)
+    box.set_value("Transit-Oriented Development (TOD)").run()
+    assert not at.exception and not at.error
+    tod = kpis(at)
+    assert int(tod["Est. Population"].replace(",", "")) > 1.2 * int(base["Est. Population"].replace(",", ""))
+    assert float(tod["Net FSI / FAR"]) > float(base["Net FSI / FAR"])
+    assert any("Masterplan archetype: Transit-Oriented Development" in s.value for s in at.subheader)
+    towers = next(m for m in at.metric if m.label.startswith("Towers"))
+    assert int(towers.value) > 20
+    at.selectbox(key="w_archetype").set_value("Sponge-City (Flood-Resilient)").run()
+    assert not at.exception
+    podium = next(m for m in at.metric if m.label == "Residential blocks on flood podium")
+    assert int(podium.value) > 100
+    assert next(m for m in at.metric if m.label == "Riparian green buffer").value == "40 m"
+
+
+def test_archetype_comparison_mode_shows_all_three_side_by_side():
+    at = run_app()
+    compare_on(at)
+    assert at.radio(key="w_compare_mode").options == ["Road-grid variants (A / B / C)", "Masterplan archetypes"]
+    at.radio(key="w_compare_mode").set_value("Masterplan archetypes").run()
+    assert not at.exception and not at.error
+    assert any("A is the Balanced Grid" in c.value for c in at.caption)
+    names = [r for r in at.radio if r.label == "Scenarios on map"][0].options
+    assert names == ["Side by side", "A: Balanced Grid", "B: Transit-Oriented Development (TOD)",
+                     "C: Sponge-City (Flood-Resilient)"]
+    table = next(df for df in at.dataframe if "Masterplan archetype" in set(df.value.index.get_level_values(-1)))
+    row = table.value.loc[table.value.index.get_level_values(-1) == "Masterplan archetype"].iloc[0].tolist()
+    assert row == ARCHETYPES_UI
+    # a 3D view of one archetype with its weather overlay
+    next(r for r in at.radio if r.label == "Scenarios on map").set_value("C: Sponge-City (Flood-Resilient)").run()
+    at.selectbox(key="w_season").set_value("Monsoon (Heavy Rain)").run()
+    go_3d(at, "cmp")
+    assert not at.exception
+    ids = deck_state(at)[2]
+    assert "building-podiums" in ids and "bioswales" in ids and "flood-ponding" in ids and ids[-1] == "buildings"
+
+
+def test_grid_variant_comparison_uses_the_selected_archetype():
+    at = run_app()
+    at.selectbox(key="w_archetype").set_value("Sponge-City (Flood-Resilient)").run()
+    compare_on(at)
+    assert not at.exception
+    assert any("(Sponge-City (Flood-Resilient))" in c.value for c in at.caption)
+
+
+def test_monsoon_shows_the_rain_banner_overlay_marker_and_flood_ponding():
+    at = run_app()
+    assert not banners(at) and not markers(at)  # no weather visuals in the All Seasons overview
+    at.selectbox(key="w_season").set_value("Monsoon (Heavy Rain)").run()
+    assert not at.exception and not at.error
+    assert len(banners(at)) == 1 and "ng-w-monsoon" in banners(at)[0] and "Monsoon: heavy rain" in banners(at)[0]
+    assert len(markers(at)) == 1 and "ng-w-monsoon" in markers(at)[0]
+    css = next(m.value for m in at.markdown if "ng-rain" in m.value and "@keyframes" in m.value)
+    assert "animation: ng-rain" in css and "pointer-events: none" in css and "prefers-reduced-motion" in css
+    go_3d(at)
+    ids = deck_state(at)[2]
+    assert "flood-ponding" in ids and ids[-1] == "buildings" and ids[0] == "season-tint"
+
+
+def test_summer_and_winter_have_their_own_banners_and_overlays():
+    at = run_app()
+    at.selectbox(key="w_season").set_value("Summer (Peak Heat)").run()
+    assert "ng-w-summer" in banners(at)[0] and "hot asphalt" in banners(at)[0]
+    assert "heat-overlay" in deck_state(go_3d(at))[2]
+    at = run_app()
+    at.selectbox(key="w_season").set_value("Winter (Solar & Wind)").run()
+    assert "ng-w-winter" in banners(at)[0] and "shaded canyons" in banners(at)[0]
+    ids = deck_state(go_3d(at))[2]
+    assert {"winter-shadows", "shaded-canyons", "shadow-vectors"} <= set(ids)
+
+
+def test_realistic_lighting_toggle_renders_pydeck_html_and_back():
+    at = run_app()
+    at.selectbox(key="w_season").set_value("Winter (Solar & Wind)").run()
+    go_3d(at)
+    assert len(at.get("deck_gl_json_chart")) == 1
+    at.checkbox(key="single_realistic").set_value(True).run()
+    assert not at.exception and not at.error
+    assert len(at.get("deck_gl_json_chart")) == 0  # swapped for pydeck's own viewer
+    at.checkbox(key="single_realistic").set_value(False).run()
+    assert len(at.get("deck_gl_json_chart")) == 1
+
+
+def test_2d_map_carries_the_weather_overlay_without_errors():
+    for label in ("Monsoon (Heavy Rain)", "Summer (Peak Heat)", "Winter (Solar & Wind)"):
+        at = run_app()
+        at.selectbox(key="w_season").set_value(label).run()
+        assert not at.exception and not at.error
+        assert len(at.get("deck_gl_json_chart")) == 0 and banners(at)

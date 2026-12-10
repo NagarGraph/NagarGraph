@@ -90,16 +90,23 @@ def _footprint(parcel: Polygon, a: BuildingAssumptions) -> Polygon | None:
 
 
 def generate_buildings(
-    parcels_gdf: gpd.GeoDataFrame, assumptions: BuildingAssumptions | None = None
+    parcels_gdf: gpd.GeoDataFrame,
+    assumptions: BuildingAssumptions | None = None,
+    floors_by_parcel: dict[int, int] | None = None,
+    podium_by_parcel: dict[int, float] | None = None,
 ) -> gpd.GeoDataFrame:
     """One setback rectangle per residential, commercial or civic parcel (EPSG:4326).
 
-    Civic buildings carry ``facility_type`` (``hospital``, ``police``, ``school``) and ``facility_name``;
-    they are left out of the population capacity.
+    Civic buildings carry ``facility_type`` (``hospital``, ``police``, ``school``, ``transit``, ``utility``) and
+    ``facility_name``; they are left out of the population capacity.
+
+    ``floors_by_parcel`` overrides the storey count of residential / commercial parcels (masterplan archetypes use
+    it; locked pins and civic buildings keep their own). ``podium_by_parcel`` raises a building on a base of that many
+    metres; it is stored in ``podium_m`` and does not add floor area.
     """
     a = assumptions or BuildingAssumptions()
     cols = ["building_id", "parcel_id", "land_use", "facility_type", "facility_name", "floors",
-            "footprint_area_m2", "floor_area_m2", "locked"]
+            "footprint_area_m2", "floor_area_m2", "locked", "podium_m"]
     if len(parcels_gdf) == 0:
         return gpd.GeoDataFrame({c: [] for c in cols}, geometry=[], crs=4326)
     utm = estimate_utm_crs(parcels_gdf)
@@ -124,6 +131,8 @@ def generate_buildings(
             if civic and ftype not in CIVIC_FLOORS:
                 continue
             floors = CIVIC_FLOORS[ftype] if civic else floors_for[p["land_use"]]
+            if not civic and floors_by_parcel and int(p["parcel_id"]) in floors_by_parcel:
+                floors = max(1, int(floors_by_parcel[int(p["parcel_id"])]))
         area = fp.area
         rows.append(
             {
@@ -136,6 +145,7 @@ def generate_buildings(
                 "footprint_area_m2": round(area, 3),
                 "floor_area_m2": round(area * floors, 3),
                 "locked": locked,
+                "podium_m": float((podium_by_parcel or {}).get(int(p["parcel_id"]), 0.0)) if not (civic or locked) else 0.0,
             }
         )
         geoms.append(fp)

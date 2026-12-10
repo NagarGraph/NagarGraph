@@ -149,6 +149,7 @@ def allocate_land_use(
     nobuild_m: BaseGeometry | None,
     arterial_row_m: BaseGeometry | None,
     shares: dict[str, float],
+    riparian_m: float = 0.0,
 ) -> list[str]:
     """Assign a land use to every parcel; returns labels in row order.
 
@@ -156,6 +157,9 @@ def allocate_land_use(
     blocks), then commercial (next to arterials, near the site centre), and
     the rest is residential. Each step adds parcels only while that brings
     the running area closer to its target.
+
+    ``riparian_m`` keeps every parcel within that distance of a no-build zone green (a widened riparian buffer).
+    Those parcels count towards the park target, which is raised to cover them when the buffer alone exceeds it.
     """
     geoms = list(parcels_m.geometry)
     areas = [g.area for g in geoms]
@@ -170,6 +174,12 @@ def allocate_land_use(
     # 1. Park: first parcels bordering no-build zones...
     park_target = shares["park"] * total
     park_area = 0.0
+    if riparian_m > 0 and nobuild_m is not None and not nobuild_m.is_empty:
+        for i in free():
+            if geoms[i].distance(nobuild_m) <= riparian_m:
+                labels[i] = "park"
+                park_area += areas[i]
+        park_target = max(park_target, park_area)
     if nobuild_m is not None and not nobuild_m.is_empty:
         near = [i for i in free() if geoms[i].distance(nobuild_m) <= _NEAR_NOBUILD_M]
         near.sort(key=lambda i: (blocks[i], geoms[i].distance(nobuild_m), i))
@@ -447,8 +457,11 @@ def generate_parcels(
     target_population: float | None = None,
     civic_counts: dict[str, int] | None = None,
     locked: gpd.GeoDataFrame | None = None,
+    riparian_green_m: float = 0.0,
 ) -> gpd.GeoDataFrame:
     """Cut the site into labelled parcels.
+
+    ``riparian_green_m`` (> 0) keeps all parcels within that distance of a no-build zone as park.
 
     ``locked`` holds user-placed footprints (see ``core.manual_edits.locked_footprints``). They are kept
     exactly as given, with ``locked=True`` and their own land use and floors (``pin_floors``), and the
@@ -508,7 +521,7 @@ def generate_parcels(
     arterial = roads_m[roads_m["road_class"] == "arterial"] if len(roads_m) else roads_m
     arterial_row = road_right_of_way(arterial, widths) if len(arterial) else None
     if rows:
-        labels = allocate_land_use(parcels_m, nobuild_m, arterial_row, shares)
+        labels = allocate_land_use(parcels_m, nobuild_m, arterial_row, shares, riparian_green_m)
         if target_population is not None and target_population > 0:
             required = civic_requirements(target_population, civic_counts)
             for _, meta in locked_rows:  # placed facilities already count
