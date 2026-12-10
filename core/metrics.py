@@ -168,6 +168,13 @@ def compute_road_connectivity(roads_gdf: gpd.GeoDataFrame | None, utm=None) -> C
     )
 
 
+def floor_area_ratio(buildings_gdf: gpd.GeoDataFrame | None, net_developable_area_m2: float) -> float:
+    """Net FSI / FAR: total gross floor area of every building (civic included) / net developable area."""
+    if buildings_gdf is None or len(buildings_gdf) == 0 or net_developable_area_m2 <= 0:
+        return 0.0
+    return float(buildings_gdf["floor_area_m2"].sum()) / float(net_developable_area_m2)
+
+
 def compare_population(estimated: int, target: int) -> PopulationComparison:
     if target <= 0:
         raise ValueError("target population must be positive")

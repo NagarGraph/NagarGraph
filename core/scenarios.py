@@ -14,7 +14,8 @@ from core.buildings import (
     estimate_capacity,
     generate_buildings,
 )
-from core.metrics import ScenarioMetrics, evaluate_scenario
+from core.manual_edits import locked_footprints, with_obstacles
+from core.metrics import ScenarioMetrics, evaluate_scenario, floor_area_ratio
 from core.parcels import civic_summary, generate_park_amenities, generate_parcels, gym_area_m2
 from core.roads import generate_road_network
 
@@ -44,6 +45,7 @@ class BaseTargets:
     police: int = 0
     schools: int = 0
     gym_parks: bool = True
+    pins: tuple = ()  # manual architect pins as (lon, lat, brush) tuples
 
 
 def _civic_counts(inputs: dict) -> dict[str, int]:
@@ -147,6 +149,7 @@ def derive_inputs(base: BaseTargets) -> list[tuple[str, str, dict]]:
         seed=base.seed,
         civic_hospitals=int(base.hospitals), civic_police=int(base.police), civic_schools=int(base.schools),
         gym_parks=bool(base.gym_parks),
+        manual_pins=[{"lon": p[0], "lat": p[1], "brush": p[2]} for p in base.pins],
     )
     a = dict(common, pattern=base.pattern, spacing_m=base.spacing_m, angle_deg=base.angle_deg)
     b = dict(
@@ -181,13 +184,16 @@ def run_scenario(
     assumptions: BuildingAssumptions,
 ) -> Scenario:
     """Run roads, parcels, buildings and evaluation for one set of inputs."""
+    # User-placed structures are locked first; roads then route around them and parcels are cut around them.
+    locked = locked_footprints(inputs.get("manual_pins") or [], site_gdf, nobuild_gdf).gdf
     roads, road_warning = generate_road_network(
-        site_gdf, nobuild_gdf, inputs["spacing_m"], inputs["angle_deg"], inputs["pattern"], inputs["seed"]
+        site_gdf, with_obstacles(nobuild_gdf, locked), inputs["spacing_m"], inputs["angle_deg"], inputs["pattern"],
+        inputs["seed"],
     )
     parcels = generate_parcels(
         site_gdf, nobuild_gdf, roads,
         inputs["residential_pct"], inputs["commercial_pct"], inputs["park_pct"],
-        target_population=inputs["target_population"], civic_counts=_civic_counts(inputs),
+        target_population=inputs["target_population"], civic_counts=_civic_counts(inputs), locked=locked,
     )
     amenities = generate_park_amenities(parcels) if inputs.get("gym_parks", True) else generate_park_amenities(None)
     buildings = generate_buildings(parcels, assumptions)
@@ -203,6 +209,7 @@ def run_scenario(
     flat = flatten_metrics(metrics, capacity.households, capacity.residential_floor_area_m2)
     flat.update(flatten_seasonal(seasonal))
     flat.update(flatten_civic(parcels, amenities, inputs["target_population"], _civic_counts(inputs)))
+    flat["floor_area_ratio"] = floor_area_ratio(buildings, metrics.net_developable_area_m2)
     return Scenario(
         scenario_id=scenario_id,
         name=name,
@@ -458,6 +465,8 @@ def comparison_rows(suite: list[Scenario], season: str = "all") -> list[tuple[st
                 lambda m, i, k=key: f"{m.get(f'civic_{k}', 0)} / {m.get(f'civic_{k}_required', 0)}",
             )
         )
+    rows.append(row("Population capacity vs target", "Net FSI / FAR (floor area / net area)",
+                    lambda m, i: f"{m.get('floor_area_ratio', 0.0):.2f}"))
     rows.append(row("Civic facilities & park amenities", "Park gym & court area (m2)",
                     lambda m, i: f"{m.get('park_gym_area_m2', 0.0):,.0f}"))
     rows.append(row("Alerts", "Warnings raised", lambda m, i: str(m["warning_count"])))

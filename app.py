@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 
 import folium
+import folium.plugins
 import geopandas as gpd
 import pandas as pd
 import streamlit as st
@@ -31,7 +32,19 @@ from core.climate import (
     evaluate_all_seasons,
 )
 from core.env_api import fetch_climate, fetch_terrain, season_context
-from core.metrics import evaluate_scenario
+from core.manual_edits import (
+    BRUSH_NAMES,
+    BRUSHES,
+    boundary_to_geojson,
+    locked_footprints,
+    merge_no_build,
+    no_build_zones,
+    normalize_pins,
+    pins_summary,
+    split_drawings,
+    with_obstacles,
+)
+from core.metrics import evaluate_scenario, floor_area_ratio
 from core.osm_context import fetch_osm_no_build, merge_osm_into_analysis
 from core.prompt_parser import config_for_key, parse_planning_prompt_ex
 from core.parcels import (
@@ -79,6 +92,8 @@ CIVIC_STYLE = {  # facility_type -> (fill, edge) for 2D buildings
     "hospital": ("#c8102e", "#ffffff"),
     "police": ("#14286e", "#d4af37"),
     "school": ("#0d9488", "#ccfbf1"),
+    "transit": ("#7c3aed", "#ffffff"),
+    "utility": ("#64748b", "#facc15"),
 }
 LEGEND = [
     ("Site boundary", "#1f4ed8"),
@@ -92,13 +107,14 @@ LEGEND = [
     ("Police / Emergency Station", CIVIC_STYLE["police"][0]),
     ("Public School", CIVIC_STYLE["school"][0]),
     ("Park gym & sports court", "#2563a8"),
+    ("Manual pin (architect brush)", "#f59e0b"),
     ("Arterial road", "#222222"),
     ("Secondary road", "#666666"),
 ]
 
 
 def build_map(site_geom, no_build_geoms, roads, parcels, buildings, legend=True, season="all", auto_nobuild=None,
-              amenities=None):
+              amenities=None, pins=None, pending_boundary=None, draw=None):
     """Folium map with consistent land-use styling, framed on the site (or the layers)."""
     if site_geom is not None:
         minx, miny, maxx, maxy = site_geom.bounds
@@ -192,6 +208,26 @@ def build_map(site_geom, no_build_geoms, roads, parcels, buildings, legend=True,
                 "color": "#b45309", "weight": 2, "dashArray": "6 4", "fillColor": "#f59e0b", "fillOpacity": 0.5,
             },
         ).add_to(fmap)
+    for pin in pins or []:  # manual architect pins, drawn on top as small coloured dots
+        brush = BRUSHES[pin["brush"]]
+        folium.CircleMarker(
+            location=[pin["lat"], pin["lon"]], radius=6, color="#ffffff", weight=2, fill=True,
+            fill_color=brush.color, fill_opacity=1.0, tooltip=f"{brush.label} (manual pin)",
+        ).add_to(fmap)
+    if pending_boundary:
+        folium.GeoJson(
+            pending_boundary, name="Drawn boundary (pending)", tooltip="Drawn boundary (not used yet)",
+            style_function=lambda _: {"color": "#38bdf8", "weight": 3, "dashArray": "8 6", "fillColor": "#38bdf8",
+                                      "fillOpacity": 0.08},
+        ).add_to(fmap)
+    if draw:  # polygon: a new site boundary; marker: a pin with the selected architect brush
+        folium.plugins.Draw(
+            export=False, position="topleft", show_geometry_on_click=False,
+            draw_options={"polyline": False, "rectangle": False, "circle": False, "circlemarker": False,
+                          "polygon": {"allowIntersection": False, "shapeOptions": {"color": "#38bdf8"}},
+                          "marker": draw == "full"},
+            edit_options={"edit": False, "remove": True},
+        ).add_to(fmap)
     if legend:
         legend_html = (
             '<div style="position:fixed;bottom:20px;left:20px;z-index:9999;'
@@ -211,15 +247,65 @@ def build_map(site_geom, no_build_geoms, roads, parcels, buildings, legend=True,
 
 
 
-st.set_page_config(page_title="NagarGraph", layout="wide")
-st.title("NagarGraph")
+st.set_page_config(page_title="NagarGraph", page_icon="🏙️", layout="wide", initial_sidebar_state="expanded")
+
+STUDIO_CSS = """
+<style>
+html, body, [class*="css"], .stApp { font-family: Inter, "Segoe UI", system-ui, -apple-system, sans-serif; }
+.stApp { background: #0b1220; }
+.block-container { padding: 1.1rem 1.6rem 1.2rem 1.6rem; max-width: 100%; }
+header[data-testid="stHeader"] { background: transparent; height: 2.2rem; }
+h1, h2, h3, h4 { letter-spacing: -0.01em; font-weight: 650; }
+h2 { font-size: 1.35rem; } h3 { font-size: 1.1rem; }
+/* top bar */
+.ng-bar { display: flex; align-items: baseline; gap: 0.75rem; margin: 0 0 0.5rem 0; }
+.ng-title { font-size: 1.55rem; font-weight: 750; letter-spacing: -0.02em; color: #f1f5f9; }
+.ng-sub { font-size: 0.82rem; color: #94a3b8; letter-spacing: 0.04em; text-transform: uppercase; }
+.ng-badge { margin-left: auto; font-size: 0.72rem; color: #fbbf24; border: 1px solid #5b4a1b; background: #2a2210;
+            padding: 0.12rem 0.6rem; border-radius: 999px; white-space: nowrap; }
+/* sidebar */
+section[data-testid="stSidebar"] { background: #0f172a; border-right: 1px solid #1e293b; }
+section[data-testid="stSidebar"] .block-container, section[data-testid="stSidebar"] > div { padding-top: 0.8rem; }
+.ng-side-title { font-size: 0.72rem; letter-spacing: 0.12em; text-transform: uppercase; color: #64748b; margin: 0 0 0.4rem 0.1rem; }
+section[data-testid="stSidebar"] [data-testid="stExpander"] { border: 1px solid #1e293b; border-radius: 12px; background: #111a2e;
+            margin-bottom: 0.55rem; }
+section[data-testid="stSidebar"] [data-testid="stExpander"] summary { font-weight: 600; color: #e2e8f0; }
+/* cards: KPIs, metrics */
+div[data-testid="stMetric"] { background: linear-gradient(160deg, #131d33 0%, #0f1728 100%); border: 1px solid #1e293b;
+            border-radius: 14px; padding: 0.7rem 0.95rem; }
+div[data-testid="stMetricLabel"] { color: #94a3b8; }
+div[data-testid="stMetricValue"] { font-size: 1.55rem; font-weight: 700; color: #f8fafc; }
+/* tabs */
+.stTabs [data-baseweb="tab-list"] { gap: 0.3rem; border-bottom: 1px solid #1e293b; }
+.stTabs [data-baseweb="tab"] { border-radius: 10px 10px 0 0; padding: 0.45rem 1.1rem; color: #94a3b8; }
+.stTabs [aria-selected="true"] { color: #f8fafc; background: #111a2e; }
+/* controls */
+.stButton > button, .stDownloadButton > button, [data-testid="stFormSubmitButton"] > button { border-radius: 10px; font-weight: 600; }
+div[data-testid="stForm"] { border: none; padding: 0; }
+div[data-testid="stAlert"] { border-radius: 12px; }
+div[data-testid="stExpander"] { border-radius: 12px; }
+iframe { border-radius: 14px; border: 1px solid #1e293b; }
+</style>
+"""
+st.markdown(STUDIO_CSS, unsafe_allow_html=True)
+st.markdown(
+    '<div class="ng-bar"><span class="ng-title">NagarGraph</span>'
+    '<span class="ng-sub">Architect &amp; Civil Engineering Studio</span>'
+    '<span class="ng-badge" title="Capacity, climate and FAR figures are simplified planning heuristics, '
+    'not regulatory or engineering results.">Conceptual &middot; non-regulatory</span></div>',
+    unsafe_allow_html=True,
+)
 
 # ---- Describe your layout (plain-English prompt) --------------------------
-PROMPT_EXAMPLES = [
-    "Monsoon-resilient eco-town for 30,000 people with 30% parks",
-    "High-density commercial hub for 60,000 people with rotated grid",
-    "Low-rise suburban neighborhood with wide 150m blocks",
+PROMPT_CHIPS = [  # (short label, full prompt applied when clicked)
+    ("Monsoon eco-town", "Monsoon-resilient eco-town for 30,000 people with 30% parks"),
+    ("High-density hub", "High-density commercial hub for 60,000 people with rotated grid"),
+    ("Low-rise suburb", "Low-rise suburban neighborhood with wide 150m blocks"),
 ]
+PROMPT_EXAMPLES = [full for _, full in PROMPT_CHIPS]
+SITE_SOURCES = ["Sample site", "Upload GeoJSON", "Draw on map"]
+SAMPLE_CENTRE = (21.1045, 79.005)
+PUBLIC_MAP_HEIGHT = 650
 # prompt setting -> widget key
 _WIDGETS = {
     "target_population": "w_target_population", "residential_pct": "w_residential", "commercial_pct": "w_commercial",
@@ -281,18 +367,93 @@ def apply_prompt(text=None):
                              "llm_error": result.llm_error, "toast": True}
 
 
-st.markdown("#### Describe Your Layout (Prompt)")
-st.text_area(
-    "Describe Your Layout (Prompt)",
-    key="prompt_text",
-    height=90,
-    label_visibility="collapsed",
-    placeholder="e.g. Eco-town for 50k people, 30% parks, 60% residential, tight grid rotated 45 degrees, mid-rise, monsoon",
-)
-st.button("Apply Prompt", type="primary", on_click=apply_prompt)
-chip_cols = st.columns(len(PROMPT_EXAMPLES))
-for i, (col, example) in enumerate(zip(chip_cols, PROMPT_EXAMPLES)):
-    col.button(example, key=f"chip_{i}", on_click=apply_prompt, args=(example,), use_container_width=True)
+# manual architect pins and drawn boundaries live in session state
+ss = st.session_state
+ss.setdefault("manual_pins", [])
+ss.setdefault("map_epoch", 0)
+
+
+def _bump_map() -> None:
+    """A new map key remounts the map component, which clears the shapes drawn on it."""
+    ss["map_epoch"] = ss.get("map_epoch", 0) + 1
+
+
+def clear_pins() -> None:
+    ss["manual_pins"] = []
+    _bump_map()
+
+
+def undo_pin() -> None:
+    ss["manual_pins"] = list(ss.get("manual_pins") or [])[:-1]
+    _bump_map()
+
+
+def add_coord_pin() -> None:
+    ss["manual_pins"] = list(ss.get("manual_pins") or []) + [
+        {"lon": float(ss.get("w_pin_lon", 0.0)), "lat": float(ss.get("w_pin_lat", 0.0)),
+         "brush": ss.get("w_brush") or BRUSH_NAMES[0]}
+    ]
+    _bump_map()
+
+
+def use_drawn_boundary() -> None:
+    drawn = ss.pop("pending_boundary", None)
+    if drawn:
+        ss["drawn_site"] = drawn
+        ss["w_site_source"] = "Draw on map"
+    _bump_map()
+
+
+def discard_pending_boundary() -> None:
+    ss.pop("pending_boundary", None)
+    _bump_map()
+
+
+def clear_drawn_boundary() -> None:
+    ss.pop("drawn_site", None)
+    ss.pop("pending_boundary", None)
+    _bump_map()
+
+
+def handle_drawings(result, allow_pins: bool = True) -> None:
+    """React to what the user drew: remember a polygon as the pending boundary, turn markers into pins."""
+    polygon, new_pins = split_drawings((result or {}).get("all_drawings"), ss.get("w_brush") or BRUSH_NAMES[0], allow_pins)
+    if new_pins:  # commit the markers, then remount the map so the pins show as styled dots
+        ss["manual_pins"] = list(ss.get("manual_pins") or []) + new_pins
+        if polygon is not None:
+            ss["pending_boundary"] = polygon
+        _bump_map()
+        st.rerun()
+    if polygon is not None and polygon != ss.get("pending_boundary"):
+        ss["pending_boundary"] = polygon
+        st.rerun()  # shows the "Use Drawn Boundary" button; the drawn shape stays on the map
+
+
+def render_pending_boundary_bar() -> None:
+    if ss.get("pending_boundary"):
+        c1, c2, c3 = st.columns([2, 2, 5], vertical_alignment="center")
+        c1.button("Use Drawn Boundary", type="primary", on_click=use_drawn_boundary, key="use_drawn_boundary",
+                  width="stretch")
+        c2.button("Discard drawn shape", on_click=discard_pending_boundary, key="discard_drawn", width="stretch")
+        c3.caption("A polygon is drawn on the map. Use it as the site boundary instead of the current one.")
+
+
+def prompt_bar() -> None:
+    """One row: the prompt box with Apply, then three quick presets."""
+    c_form, *c_chips = st.columns([7, 1.5, 1.5, 1.5], vertical_alignment="bottom")
+    with c_form:
+        with st.form("prompt_form", border=False):
+            c_in, c_go = st.columns([6, 1], vertical_alignment="bottom")
+            c_in.text_input(
+                "Describe your layout", key="prompt_text", label_visibility="collapsed",
+                placeholder="Describe your layout: 50k people, 30% parks, 2 hospitals, grid rotated 45 degrees, monsoon...",
+            )
+            c_go.form_submit_button("Apply", type="primary", on_click=apply_prompt, width="stretch")
+    for i, (col, (label, full)) in enumerate(zip(c_chips, PROMPT_CHIPS)):
+        col.button(label, key=f"chip_{i}", on_click=apply_prompt, args=(full,), help=full, width="stretch")
+
+
+prompt_bar()
 
 _fb = st.session_state.get("prompt_feedback")
 if _fb:
@@ -314,80 +475,93 @@ if _fb:
     elif _fb.get("llm_used"):
         st.caption("AI parsing filled in details the built-in rules did not catch.")
 
-# ---- Sidebar: mode and site input ----------------------------------------
-mode = st.sidebar.radio("Mode", ["Single scenario", "Scenario comparison"])
-st.sidebar.header("Site")
-source = st.sidebar.radio("GeoJSON source", ["Sample site", "Upload GeoJSON"])
-payload = None
-if source == "Sample site":
-    payload = SAMPLE_PATH
-else:
-    upload = st.sidebar.file_uploader("GeoJSON file", type=["geojson", "json"])
-    if upload is not None:
-        payload = upload.getvalue()
+# ---- Sidebar: three accordions --------------------------------------------
+st.sidebar.markdown('<div class="ng-side-title">Studio controls</div>', unsafe_allow_html=True)
+upload = None
 
-# ---- Sidebar: parameters -------------------------------------------------
-st.sidebar.header("Road grid")
-road_pattern = st.sidebar.selectbox("Road pattern", PATTERNS, key="w_road_pattern")
-road_spacing = st.sidebar.slider("Road spacing (m)", 40, 300, 120, step=10, key="w_road_spacing")
-road_angle = st.sidebar.slider("Road angle (degrees)", 0, 180, 0, step=5, key="w_road_angle")
+with st.sidebar.expander("1. Site & Draw Boundary", expanded=True):
+    source = st.radio("Site source", SITE_SOURCES, key="w_site_source",
+                      help="Use the sample, upload a GeoJSON file, or draw the boundary on the map.")
+    if source == "Upload GeoJSON":
+        upload = st.file_uploader("GeoJSON file", type=["geojson", "json"])
+    elif source == "Draw on map":
+        if ss.get("drawn_site"):
+            st.success("Using your drawn boundary.")
+            st.button("Clear drawn boundary", on_click=clear_drawn_boundary, key="clear_drawn", width="stretch")
+        else:
+            st.info("Use the polygon tool on the map, then press Use Drawn Boundary.")
+    osm_auto = st.checkbox(
+        "Auto-protect existing highways & rivers (OSM)", value=True, key="w_osm_auto",
+        help="Looks up major roads, railways, rivers and lakes inside the site on OpenStreetMap and keeps "
+             "them clear as no-build zones. Needs an internet connection; results are cached for an hour.",
+    )
+    use_env = st.checkbox(
+        "Show live terrain & local climate (Open-Meteo)", value=True, key="w_env_api",
+        help="Looks up elevation on a 5 x 5 grid over the site and recent local temperature and rain. Context only: "
+             "it does not change the layout. Needs an internet connection.",
+    )
 
-st.sidebar.header("Land use (%)")
-residential = st.sidebar.slider("Residential", 0, 100, 50, key="w_residential")
-commercial = st.sidebar.slider("Commercial", 0, 100, 15, key="w_commercial")
-green = st.sidebar.slider("Park / open space", 0, 100, 15, key="w_green")
-roads_pct = st.sidebar.slider("Roads and utilities", 0, 100, 20, key="w_roads_pct")
-total_pct = residential + commercial + green + roads_pct
-shares_ok = total_pct == 100
-if shares_ok:
-    st.sidebar.success("Land-use shares sum to 100%")
-else:
-    st.sidebar.error(f"Land-use shares sum to {total_pct}%; they must sum to 100%.")
+with st.sidebar.expander("2. Road Grid & Zoning", expanded=True):
+    road_pattern = st.selectbox("Road pattern", PATTERNS, key="w_road_pattern")
+    road_spacing = st.slider("Road spacing (m)", 40, 300, 120, step=10, key="w_road_spacing")
+    road_angle = st.slider("Road angle (degrees)", 0, 180, 0, step=5, key="w_road_angle")
+    st.markdown("**Land use (%)**")
+    residential = st.slider("Residential", 0, 100, 50, key="w_residential")
+    commercial = st.slider("Commercial", 0, 100, 15, key="w_commercial")
+    green = st.slider("Park / open space", 0, 100, 15, key="w_green")
+    roads_pct = st.slider("Roads and utilities", 0, 100, 20, key="w_roads_pct")
+    total_pct = residential + commercial + green + roads_pct
+    shares_ok = total_pct == 100
+    if shares_ok:
+        st.success("Land-use shares sum to 100%")
+    else:
+        st.error(f"Land-use shares sum to {total_pct}%; they must sum to 100%.")
+    st.caption(
+        "Roads take the space their spacing implies. Residential, commercial and park "
+        "shares are applied to the remaining parcel area in these proportions."
+    )
+    target_population = st.number_input(
+        "Target population", min_value=1000, max_value=1_000_000, value=40_000, step=1000,
+        key="w_target_population",
+    )
 
-st.sidebar.caption(
-    "Roads take the space their spacing implies. Residential, commercial and park "
-    "shares are applied to the remaining parcel area in these proportions."
-)
+with st.sidebar.expander("3. Civic & Engineering Scenarios", expanded=False):
+    st.markdown("**Civic facilities**")
+    st.caption("0 means automatic: 1 hospital per 25,000, 1 police station per 30,000 and 1 school per 12,000 people.")
+    civic_hospitals = st.number_input("Hospitals / health centers", 0, 50, 0, key="w_civic_hospitals")
+    civic_police = st.number_input("Police / emergency stations", 0, 50, 0, key="w_civic_police")
+    civic_schools = st.number_input("Public schools", 0, 50, 0, key="w_civic_schools")
+    gym_parks = st.checkbox("Gym & sports courts in larger parks", value=True, key="w_gym_parks")
+    civic_counts = {"hospital": int(civic_hospitals), "police": int(civic_police), "school": int(civic_schools)}
 
-st.sidebar.header("Targets")
-target_population = st.sidebar.number_input(
-    "Target population", min_value=1000, max_value=1_000_000, value=40_000, step=1000,
-    key="w_target_population",
-)
+    st.markdown("**Architect brush (manual pins)**")
+    brush_name = st.selectbox("Architect Brush", BRUSH_NAMES, key="w_brush")
+    st.caption(f"{BRUSHES[brush_name].help}. Use the marker tool on the 2D map: the structure is placed exactly where "
+               "you click, and roads and blocks adapt around it.")
+    _summary = pins_summary(ss.get("manual_pins"))
+    st.caption("Pins: " + (", ".join(f"{name} x {n}" for name, n in _summary.items()) or "none yet"))
+    _b1, _b2 = st.columns(2)
+    _b1.button("Undo last pin", on_click=undo_pin, key="undo_pin", disabled=not ss.get("manual_pins"), width="stretch")
+    _b2.button("Clear Manual Pins", on_click=clear_pins, key="clear_pins", disabled=not ss.get("manual_pins"),
+               width="stretch")
+    if st.checkbox("Place a pin by coordinates", key="w_pin_by_coords"):
+        _lat0, _lon0 = ss.get("site_centre", SAMPLE_CENTRE)
+        st.number_input("Latitude", value=float(_lat0), format="%.6f", key="w_pin_lat")
+        st.number_input("Longitude", value=float(_lon0), format="%.6f", key="w_pin_lon")
+        st.button("Add pin", on_click=add_coord_pin, key="add_coord_pin", width="stretch")
 
-st.sidebar.header("Civic facilities & parks")
-st.sidebar.caption("Counts of 0 are automatic: 1 hospital per 25,000, 1 police station per 30,000 and 1 school per 12,000 people.")
-civic_hospitals = st.sidebar.number_input("Hospitals / health centers", 0, 50, 0, key="w_civic_hospitals")
-civic_police = st.sidebar.number_input("Police / emergency stations", 0, 50, 0, key="w_civic_police")
-civic_schools = st.sidebar.number_input("Public schools", 0, 50, 0, key="w_civic_schools")
-gym_parks = st.sidebar.checkbox("Gym & sports courts in larger parks", value=True, key="w_gym_parks")
-civic_counts = {"hospital": int(civic_hospitals), "police": int(civic_police), "school": int(civic_schools)}
+    st.markdown("**Weather / season**")
+    season_label = st.selectbox("Weather / Season Condition", list(SEASON_LABELS.values()), key="w_season")
+    season = next(key for key, label in SEASON_LABELS.items() if label == season_label)
+    st.caption("Seasonal indices are conceptual heuristics. Wind is not modelled.")
 
-st.sidebar.header("Weather / Season")
-season_label = st.sidebar.selectbox("Weather / Season Condition", list(SEASON_LABELS.values()), key="w_season")
-season = next(key for key, label in SEASON_LABELS.items() if label == season_label)
-st.sidebar.caption("Seasonal indices are conceptual heuristics. Wind is not modelled.")
+    st.markdown("**Building assumptions**")
+    setback = st.slider("Setback (m)", 0.0, 12.0, 5.0, step=0.5)
+    res_floors = st.slider("Residential floors", 1, 12, 4, key="w_res_floors")
+    com_floors = st.slider("Commercial floors", 1, 8, 3, key="w_com_floors")
+    household_size = st.slider("Household size (persons)", 2.0, 7.0, 4.0, step=0.1)
 
-st.sidebar.header("Existing infrastructure")
-use_env = st.sidebar.checkbox(
-    "Show live terrain & local climate (Open-Meteo)", value=True, key="w_env_api",
-    help="Looks up elevation on a 5 x 5 grid over the site and recent local temperature and rain. Context only: "
-         "it does not change the layout. Needs an internet connection.",
-)
-osm_auto = st.sidebar.checkbox(
-    "Auto-protect existing highways & rivers (OSM)", value=True, key="w_osm_auto",
-    help="Looks up major roads, railways, rivers and lakes inside the site on OpenStreetMap and keeps "
-         "them clear as no-build zones. Needs an internet connection; results are cached for an hour.",
-)
-
-st.sidebar.header("Building assumptions")
-setback = st.sidebar.slider("Setback (m)", 0.0, 12.0, 5.0, step=0.5)
-res_floors = st.sidebar.slider("Residential floors", 1, 12, 4, key="w_res_floors")
-com_floors = st.sidebar.slider("Commercial floors", 1, 8, 3, key="w_com_floors")
-household_size = st.sidebar.slider("Household size (persons)", 2.0, 7.0, 4.0, step=0.1)
-
-st.sidebar.header("Prompt parsing")
-with st.sidebar.expander("AI-assisted parsing (optional)"):
+    st.markdown("**AI-assisted prompt parsing (optional)**")
     st.text_input("Gemini or OpenAI API key", type="password", key="llm_api_key_input",
                   help="Optional. Leave blank to use the built-in parser only. You can also set GEMINI_API_KEY or "
                        "OPENAI_API_KEY in st.secrets.")
@@ -428,7 +602,7 @@ def cached_climate(lat: float, lon: float):
 
 
 @st.cache_data(show_spinner=False)
-def cached_suite(site_json, nobuild_json, base_args, assumption_args, civic_args=(0, 0, 0, True)):
+def cached_suite(site_json, nobuild_json, base_args, assumption_args, civic_args=(0, 0, 0, True), pins=()):
     site = gpd.GeoDataFrame.from_features(json.loads(site_json)["features"], crs=4326)
     nobuild = (
         gpd.GeoDataFrame.from_features(json.loads(nobuild_json)["features"], crs=4326)
@@ -436,7 +610,8 @@ def cached_suite(site_json, nobuild_json, base_args, assumption_args, civic_args
         else None
     )
     base = BaseTargets(*base_args, assumptions=BuildingAssumptions(*assumption_args),
-                       hospitals=civic_args[0], police=civic_args[1], schools=civic_args[2], gym_parks=civic_args[3])
+                       hospitals=civic_args[0], police=civic_args[1], schools=civic_args[2], gym_parks=civic_args[3],
+                       pins=tuple(pins))
     return generate_scenario_suite(site, nobuild, base)
 
 
@@ -498,18 +673,28 @@ def _hex(rgba):
     return "#{:02x}{:02x}{:02x}".format(*rgba[:3])
 
 
-def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, buildings, height=600, suffix="", season="all",
-                    amenities=None):
-    """2D / 3D toggle above the map, plus camera presets for the 3D view."""
+def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, buildings, height=PUBLIC_MAP_HEIGHT, suffix="",
+                    season="all", amenities=None, pins=None, editable=False):
+    """2D / 3D toggle above the map, plus camera presets for the 3D view.
+
+    With ``editable`` the 2D map carries the draw tools (polygon: new site boundary, marker: architect pin).
+    """
     cam_key = f"{prefix}_camera"
     st.session_state.setdefault(cam_key, "oblique")
     view = st.radio("Map view", ["2D Map", "3D City & Street View"], horizontal=True, key=f"{prefix}_view_mode")
     if view == "2D Map":
         fmap = build_map(manual_analysis.site, manual_analysis.no_build, roads, parcels, buildings, season=season,
-                         auto_nobuild=auto_gdf, amenities=amenities)
+                         auto_nobuild=auto_gdf, amenities=amenities, pins=pins,
+                         pending_boundary=ss.get("pending_boundary") if editable else None,
+                         draw="full" if editable else None)
         if season != "all":
             st.caption(f"Season view: {SEASON_LABELS[season]}. The basemap is lightly tinted to match.")
-        st_folium(fmap, height=height, use_container_width=True, returned_objects=[], key=f"{prefix}_map_2d{suffix}")
+        out = st_folium(
+            fmap, height=height, use_container_width=True, returned_objects=["all_drawings"] if editable else [],
+            key=f"{prefix}_map_2d{suffix}_{ss.get('map_epoch', 0) if editable else 0}",
+        )
+        if editable:
+            handle_drawings(out)
         return
 
     def choose(preset):
@@ -654,6 +839,20 @@ def render_assumptions_panel():
 - **Infeasible target**: the upper bound is net developable area × coverage × residential floors ×
   efficiency ÷ net area per household × household size. A target above it triggers an "infeasible" alert.
 
+#### Net FSI / FAR
+- **Net FSI / FAR** = total gross floor area of every building (residential, commercial and civic) ÷ net
+  developable area. It is a conceptual density figure, not a bylaw FAR (which is usually per plot).
+- **Green coverage** = park parcel area ÷ net developable area. **Climate score** = the mean of the
+  conceptual flood-resilience, thermal-comfort and open-space-exposure scores (or the selected season's own score).
+
+#### Manual architect pins
+- A pin becomes a rectangle centred where you clicked: hospital 40 x 30 m (5 floors), police / fire station
+  30 x 25 m (2), school 50 x 40 m (3), transit hub 40 x 25 m (2), utility yard / STP 40 x 40 m (1),
+  landmark tower 25 x 25 m (12 floors), park pocket 30 x 30 m and no-build zone 40 x 40 m.
+- Placed structures are **locked**: their position, land use and floors are never changed. Roads keep clear of them and
+  the surrounding blocks are cut around them. Placed hospitals, police stations and schools count towards the civic
+  requirements. A pin is skipped, with a note, if it is outside the site, in a no-build zone or on another pin.
+
 #### Civic facilities and park amenities
 - **Civic parcels** are taken from non-park parcels, preferably on arterials: at least 1 hospital / primary health
   center per 25,000 target population, 1 police / emergency station per 30,000 and 1 public school per 12,000
@@ -715,9 +914,7 @@ def render_env_context():
 
 
 def render_comparison(analysis, site_gdf, nobuild_gdf):
-    st.warning(f"**Conceptual and non-regulatory.** {CONCEPTUAL_DISCLAIMER}", icon="⚠️")
-    st.header("Scenario Comparison")
-    render_env_context()
+    st.subheader("Scenario Comparison")
     st.caption(
         "A uses your sidebar settings. B rotates the grid by +30° and tightens spacing by 20%. "
         "C switches to the offset grid, widens spacing by 15% and adds 5 points to park "
@@ -738,13 +935,14 @@ def render_comparison(analysis, site_gdf, nobuild_gdf):
                 site_gdf.to_json(), nobuild_gdf.to_json() if len(nobuild_gdf) else None,
                 base_args, assumption_args,
                 (int(civic_hospitals), int(civic_police), int(civic_schools), bool(gym_parks)),
+                tuple((p["lon"], p["lat"], p["brush"]) for p in pins),
             )
     except Exception as exc:  # shown as guidance, not a stack trace
         st.error(
             f"**Scenario generation failed** ({type(exc).__name__}: {exc}). Try a larger road spacing, "
             "a different angle, or check that the site is not almost entirely covered by no-build zones."
         )
-        st.stop()
+        return
 
     for s in suite:
         for alert in s.warnings:
@@ -893,10 +1091,46 @@ def render_comparison(analysis, site_gdf, nobuild_gdf):
                 fmap = build_map(None, [], loaded.roads, loaded.parcels, loaded.buildings, legend=False)
                 st_folium(fmap, height=420, use_container_width=True, returned_objects=[], key="loaded_map")
 
-    render_assumptions_panel()
+
+# ---- Main: resolve the site -----------------------------------------------
 
 
-# ---- Main: validation and map -------------------------------------------
+def render_draw_canvas() -> None:
+    """Blank hero map for drawing a brand-new site boundary (no GeoJSON needed)."""
+    st.info("**Draw your site.** Pan and zoom to your plot (the search box finds places), choose the polygon tool, "
+            "click each corner and close the shape, then press **Use Drawn Boundary**.")
+    render_pending_boundary_bar()
+    fmap = folium.Map(location=list(ss.get("site_centre", SAMPLE_CENTRE)), zoom_start=15)
+    folium.plugins.Geocoder(collapsed=True, position="topright").add_to(fmap)
+    if ss.get("pending_boundary"):
+        folium.GeoJson(
+            ss["pending_boundary"], name="Drawn boundary (pending)",
+            style_function=lambda _: {"color": "#38bdf8", "weight": 3, "dashArray": "8 6", "fillOpacity": 0.08},
+        ).add_to(fmap)
+    folium.plugins.Draw(
+        export=False, position="topleft", show_geometry_on_click=False,
+        draw_options={"polyline": False, "rectangle": False, "circle": False, "circlemarker": False, "marker": False,
+                      "polygon": {"allowIntersection": False, "shapeOptions": {"color": "#38bdf8"}}},
+        edit_options={"edit": False, "remove": True},
+    ).add_to(fmap)
+    out = st_folium(fmap, height=PUBLIC_MAP_HEIGHT, use_container_width=True, returned_objects=["all_drawings"],
+                    key=f"draw_site_{ss.get('map_epoch', 0)}")
+    handle_drawings(out, allow_pins=False)
+
+
+if source == "Draw on map" and not ss.get("drawn_site"):
+    render_draw_canvas()
+    st.stop()
+
+payload = None
+if source == "Sample site":
+    payload = SAMPLE_PATH
+elif source == "Upload GeoJSON":
+    if upload is not None:
+        payload = upload.getvalue()
+else:
+    payload = boundary_to_geojson(ss["drawn_site"])
+
 if payload is None:
     st.info("Upload a GeoJSON file in the sidebar to begin.")
     st.stop()
@@ -914,7 +1148,13 @@ for message in analysis.warnings:
     st.warning(message)
 
 site_gdf = gpd.GeoDataFrame(geometry=[analysis.site], crs=4326)
-manual_analysis = analysis  # the file's own no-build zones, drawn in red
+_centre = analysis.site.centroid
+ss["site_centre"] = (_centre.y, _centre.x)
+
+# Manual pins: "No-Build Zone" pins join the file's own no-build zones (drawn red) before anything else runs.
+pins, pin_messages = normalize_pins(ss.get("manual_pins"))
+manual_analysis = merge_no_build(analysis, no_build_zones(pins, site_gdf))  # the file's zones plus no-build pins
+analysis = manual_analysis
 manual_nobuild_gdf = gpd.GeoDataFrame(geometry=manual_analysis.no_build, crs=4326)
 auto_gdf = None
 if osm_auto:
@@ -937,24 +1177,21 @@ if use_env:
         _c = manual_analysis.site.centroid
         _climate = cached_climate(_c.y, _c.x)
     climate_ctx = season_context(_climate)
-if mode == "Scenario comparison":
-    if not shares_ok:
-        st.warning("Land-use shares must sum to 100% before scenarios are generated.")
-        st.stop()
-    render_comparison(analysis, site_gdf, nobuild_gdf)
-    st.stop()
 
+# ---- Generate the single scenario ----------------------------------------------------------------------
+locked_result = locked_footprints(pins, site_gdf, nobuild_gdf)  # user-placed structures, fixed before anything else
+pin_messages = pin_messages + locked_result.warnings
 parcels = buildings = capacity = metrics = seasonal = amenities = None
 try:
     with st.spinner("Generating road network..."):
         roads, road_warning = generate_road_network(
-            site_gdf, nobuild_gdf, road_spacing, road_angle, road_pattern
+            site_gdf, with_obstacles(nobuild_gdf, locked_result.gdf), road_spacing, road_angle, road_pattern
         )
     if shares_ok:
         with st.spinner("Generating parcels, buildings and metrics..."):
             parcels = generate_parcels(
                 site_gdf, nobuild_gdf, roads, residential, commercial, green, target_population=int(target_population),
-                civic_counts=civic_counts,
+                civic_counts=civic_counts, locked=locked_result.gdf,
             )
             amenities = generate_park_amenities(parcels if gym_parks else None)
             buildings = generate_buildings(parcels, assumptions)
@@ -974,98 +1211,173 @@ except Exception as exc:  # shown as guidance, not a stack trace
     )
     st.stop()
 
-if road_warning:
-    st.warning(road_warning)
-if metrics is not None:
-    for alert in metrics.warnings:
-        st.warning(alert, icon="🚨")
-else:
-    st.warning("Land-use shares must sum to 100% before parcels and buildings are generated.")
 
-st.warning(f"**Conceptual and non-regulatory.** {CONCEPTUAL_DISCLAIMER}", icon="⚠️")
+# ---- KPIs --------------------------------------------------------------------------------------------------
 
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Gross site area", f"{analysis.gross_area_m2 / 10_000:,.2f} ha")
-c2.metric("No-build area", f"{analysis.no_build_area_m2 / 10_000:,.2f} ha")
-c3.metric("Net developable area", f"{analysis.net_area_m2 / 10_000:,.2f} ha")
-c4.metric("Road length", f"{roads.length_m.sum() / 1000:,.2f} km")
-if capacity is not None:
-    d1, d2, d3 = st.columns(3)
-    d1.metric("Est. population capacity (conceptual)", f"{capacity.population:,}")
-    d2.metric("Est. households", f"{capacity.households:,}")
-    d3.metric("Residential floor area", f"{capacity.residential_floor_area_m2 / 10_000:,.1f} ha")
-st.caption(
-    f"Area computed in EPSG:{analysis.utm_epsg}. "
-    f"Roads: {road_pattern}, {road_spacing} m spacing at {road_angle}°."
-)
 
-render_env_context()
+def climate_score(results, season_key):
+    """Mean of the three conceptual season scores (0-100), or the selected season's own score."""
+    scores = {
+        "monsoon": results["monsoon"].metrics["flood_resilience_score"],
+        "summer": results["summer"].metrics["thermal_comfort_score"],
+        "winter": results["winter"].metrics["open_space_exposure_score"],
+    }
+    return scores[season_key] if season_key in scores else sum(scores.values()) / len(scores)
 
-render_map_view("single", site_gdf, nobuild_gdf, analysis, roads, parcels, buildings, season=season, amenities=amenities)
 
-if seasonal is not None:
-    render_seasonal_panel(seasonal, season)
+def render_kpis() -> None:
+    """Four-number summary strip under the map."""
+    k1, k2, k3, k4 = st.columns(4)
+    if metrics is None:
+        for col, label in zip((k1, k2, k3, k4), ("Est. Population", "Net FSI / FAR", "Green Coverage", "Climate Score")):
+            col.metric(label, "–", help="Shown once the land-use shares add up to 100%.")
+        return
+    net = analysis.net_area_m2
+    green_pct = 100.0 * float(parcels.loc[parcels["land_use"] == "park", "area_m2"].sum()) / net if net > 0 else 0.0
+    k1.metric("Est. Population", f"{capacity.population:,}", delta=f"{metrics.population.delta_pct:+.1f}% vs target",
+              help="Conceptual capacity from residential floor area and household size.")
+    k2.metric("Net FSI / FAR", f"{floor_area_ratio(buildings, net):.2f}",
+              help="Gross floor area of every building (civic included) / net developable area.")
+    k3.metric("Green Coverage", f"{green_pct:.1f}%", help="Park parcels / net developable area.")
+    k4.metric("Climate Score", f"{climate_score(seasonal, season):.0f} / 100",
+              help="Conceptual: the mean of the flood-resilience, thermal-comfort and open-space-exposure scores, "
+                   "or the selected season's own score.")
 
-if metrics is not None:
-    st.header("Scenario Evaluation Metrics")
-    if not metrics.warnings:
-        st.success("No constraint violations or target alerts for this scenario.")
 
-    st.subheader("Land use: target vs actual")
-    lu = pd.DataFrame(
-        [
-            {
-                "Land use": d.land_use,
-                "Area (ha)": round(d.area_m2 / 10_000, 2),
-                "Target %": round(d.target_pct, 2),
-                "Actual %": round(d.actual_pct, 2),
-                "Deviation (pp)": round(d.deviation_pp, 2),
-            }
-            for d in metrics.landuse
-        ]
-    )
-    st.dataframe(lu, hide_index=True, width="stretch")
+def render_far_breakdown() -> None:
+    """Floor area and coverage per use, against the net developable area."""
+    st.subheader("Floor area ratio (FAR) breakdown")
+    net = analysis.net_area_m2
+    rows = []
+    for label, mask in (
+        ("Residential", buildings["land_use"] == "residential"),
+        ("Commercial", buildings["land_use"] == "commercial"),
+        ("Civic & placed facilities", buildings["land_use"] == "civic"),
+    ):
+        sub = buildings[mask]
+        footprint, gfa = float(sub["footprint_area_m2"].sum()), float(sub["floor_area_m2"].sum())
+        rows.append({"Use": label, "Buildings": len(sub), "Footprint (ha)": round(footprint / 10_000, 2),
+                     "Gross floor area (ha)": round(gfa / 10_000, 2), "FAR contribution": round(gfa / net, 3) if net else 0.0,
+                     "Site coverage (%)": round(100 * footprint / net, 2) if net else 0.0})
+    total = {k: (round(sum(r[k] for r in rows), 3) if k != "Use" else "Total") for k in rows[0]}
+    st.dataframe(pd.DataFrame(rows + [total]), hide_index=True, width="stretch")
+    st.caption(f"Net developable area {net / 10_000:,.2f} ha. Net FSI / FAR = total gross floor area / net developable area.")
+
+
+# ---- The three tabs --------------------------------------------------------------------------------------
+tab_canvas, tab_compare, tab_civil = st.tabs(["Live Canvas & KPIs", "Scenario Comparison", "Civil & FAR Breakdown"])
+
+with tab_canvas:
+    render_pending_boundary_bar()
+    _alerts = ([road_warning] if road_warning else []) + (list(metrics.warnings) if metrics is not None else [])
+    if metrics is None:
+        st.warning("Land-use shares must sum to 100% before parcels and buildings are generated.")
+    if _alerts:
+        with st.expander(f"{len(_alerts)} alert{'s' if len(_alerts) != 1 else ''}", expanded=False):
+            for alert in _alerts:
+                st.warning(alert, icon="🚨")
+    if pin_messages:
+        with st.expander(f"{len(pin_messages)} pin note{'s' if len(pin_messages) != 1 else ''}", expanded=False):
+            for note in pin_messages:
+                st.warning(note, icon="📍")
+    render_map_view("single", site_gdf, nobuild_gdf, analysis, roads, parcels, buildings, season=season,
+                    amenities=amenities, pins=pins, editable=True)
+    render_kpis()
     st.caption(
-        f"Parcel area {parcels['area_m2'].sum() / 10_000:,.2f} ha of "
-        f"{metrics.net_developable_area_m2 / 10_000:,.2f} ha net developable; the rest is "
-        "road rights-of-way and trimmed slivers. Deviation is in percentage points."
+        f"Area computed in EPSG:{analysis.utm_epsg}. Roads: {road_pattern}, {road_spacing} m spacing at {road_angle}°. "
+        "Pick an architect brush in the sidebar, then use the marker tool on the 2D map to place a structure."
     )
 
-    st.subheader("Constraint violations (overlap with no-build zones)")
-    cv = metrics.constraints
-    v1, v2, v3, v4 = st.columns(4)
-    v1.metric("Roads (with right-of-way)", f"{cv.by_layer['roads']:,.2f} m²")
-    v2.metric("Parcels", f"{cv.by_layer['parcels']:,.2f} m²")
-    v3.metric("Buildings", f"{cv.by_layer['buildings']:,.2f} m²")
-    v4.metric("Total", f"{cv.total_m2:,.2f} m²")
+with tab_compare:
+    st.toggle("Generate scenarios A, B and C", key="w_compare",
+              help="Runs three variations of your settings (about a minute the first time, then cached).")
+    if not st.session_state.get("w_compare"):
+        st.caption("Switch the toggle on to compare your baseline with a rotated, tighter grid (B) and a "
+                   "green-priority offset grid (C).")
+    elif not shares_ok:
+        st.warning("Land-use shares must sum to 100% before scenarios are generated.")
+    else:
+        render_comparison(analysis, site_gdf, nobuild_gdf)
 
-    st.subheader("Road connectivity")
-    rc = metrics.connectivity
-    r1, r2, r3, r4, r5 = st.columns(5)
-    r1.metric("Connected components", rc.components, help="Ideal is 1")
-    r2.metric("Intersection nodes", rc.intersection_nodes, help="Nodes where 3+ segments meet")
-    r3.metric("Total nodes", rc.nodes)
-    r4.metric("Avg node degree", f"{rc.avg_degree:.2f}")
-    r5.metric("Dead-end ratio", f"{rc.dead_end_ratio:.1%}", help="Degree-1 nodes / all nodes")
+with tab_civil:
+    st.warning(f"**Conceptual and non-regulatory.** {CONCEPTUAL_DISCLAIMER}", icon="⚠️")
+    render_env_context()
+    if buildings is not None:
+        render_far_breakdown()
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Gross site area", f"{analysis.gross_area_m2 / 10_000:,.2f} ha")
+    c2.metric("No-build area", f"{analysis.no_build_area_m2 / 10_000:,.2f} ha")
+    c3.metric("Net developable area", f"{analysis.net_area_m2 / 10_000:,.2f} ha")
+    c4.metric("Road length", f"{roads.length_m.sum() / 1000:,.2f} km")
+    if capacity is not None:
+        d1, d2, d3 = st.columns(3)
+        d1.metric("Est. population capacity (conceptual)", f"{capacity.population:,}")
+        d2.metric("Est. households", f"{capacity.households:,}")
+        d3.metric("Residential floor area", f"{capacity.residential_floor_area_m2 / 10_000:,.1f} ha")
 
-    st.subheader("Civic facilities & park amenities")
-    civic = civic_summary(parcels, int(target_population), civic_counts)
-    f1, f2, f3, f4 = st.columns(4)
-    for col, t, label in zip((f1, f2, f3), FACILITY_TYPES, ("Hospitals / Health Centers", "Police Stations", "Public Schools")):
-        col.metric(label, civic["present"][t], help=f"Required: {civic['required'][t]} ({FACILITY_LABELS[t]}, "
-                   "at least 1 per 25,000 / 30,000 / 12,000 people)")
-    f4.metric("Park gym & court area", f"{gym_area_m2(amenities):,.0f} m²",
-              help="Open-air gym and sports court pads in parks larger than 1,500 m².")
+    if seasonal is not None:
+        render_seasonal_panel(seasonal, season)
 
-    st.subheader("Population capacity vs target")
-    pc = metrics.population
-    p1, p2, p3 = st.columns(3)
-    p1.metric("Estimated capacity (conceptual)", f"{pc.estimated:,}")
-    p2.metric("Target population", f"{pc.target:,}")
-    p3.metric("Difference", f"{pc.delta:+,}", delta=f"{pc.delta_pct:+.2f}%")
-if capacity is not None:
-    with st.expander("Capacity assumptions"):
-        st.json(capacity.assumptions_dict)
-        st.caption(capacity.disclaimer)
+    if metrics is not None:
+        st.header("Scenario Evaluation Metrics")
+        if not metrics.warnings:
+            st.success("No constraint violations or target alerts for this scenario.")
 
-render_assumptions_panel()
+        st.subheader("Land use: target vs actual")
+        lu = pd.DataFrame(
+            [
+                {
+                    "Land use": d.land_use,
+                    "Area (ha)": round(d.area_m2 / 10_000, 2),
+                    "Target %": round(d.target_pct, 2),
+                    "Actual %": round(d.actual_pct, 2),
+                    "Deviation (pp)": round(d.deviation_pp, 2),
+                }
+                for d in metrics.landuse
+            ]
+        )
+        st.dataframe(lu, hide_index=True, width="stretch")
+        st.caption(
+            f"Parcel area {parcels['area_m2'].sum() / 10_000:,.2f} ha of "
+            f"{metrics.net_developable_area_m2 / 10_000:,.2f} ha net developable; the rest is "
+            "road rights-of-way and trimmed slivers. Deviation is in percentage points."
+        )
+
+        st.subheader("Constraint violations (overlap with no-build zones)")
+        cv = metrics.constraints
+        v1, v2, v3, v4 = st.columns(4)
+        v1.metric("Roads (with right-of-way)", f"{cv.by_layer['roads']:,.2f} m²")
+        v2.metric("Parcels", f"{cv.by_layer['parcels']:,.2f} m²")
+        v3.metric("Buildings", f"{cv.by_layer['buildings']:,.2f} m²")
+        v4.metric("Total", f"{cv.total_m2:,.2f} m²")
+
+        st.subheader("Road connectivity")
+        rc = metrics.connectivity
+        r1, r2, r3, r4, r5 = st.columns(5)
+        r1.metric("Connected components", rc.components, help="Ideal is 1")
+        r2.metric("Intersection nodes", rc.intersection_nodes, help="Nodes where 3+ segments meet")
+        r3.metric("Total nodes", rc.nodes)
+        r4.metric("Avg node degree", f"{rc.avg_degree:.2f}")
+        r5.metric("Dead-end ratio", f"{rc.dead_end_ratio:.1%}", help="Degree-1 nodes / all nodes")
+
+        st.subheader("Civic facilities & park amenities")
+        civic = civic_summary(parcels, int(target_population), civic_counts)
+        f1, f2, f3, f4 = st.columns(4)
+        for col, t, label in zip((f1, f2, f3), FACILITY_TYPES, ("Hospitals / Health Centers", "Police Stations", "Public Schools")):
+            col.metric(label, civic["present"][t], help=f"Required: {civic['required'][t]} ({FACILITY_LABELS[t]}, "
+                       "at least 1 per 25,000 / 30,000 / 12,000 people)")
+        f4.metric("Park gym & court area", f"{gym_area_m2(amenities):,.0f} m²",
+                  help="Open-air gym and sports court pads in parks larger than 1,500 m².")
+
+        st.subheader("Population capacity vs target")
+        pc = metrics.population
+        p1, p2, p3 = st.columns(3)
+        p1.metric("Estimated capacity (conceptual)", f"{pc.estimated:,}")
+        p2.metric("Target population", f"{pc.target:,}")
+        p3.metric("Difference", f"{pc.delta:+,}", delta=f"{pc.delta_pct:+.2f}%")
+    if capacity is not None:
+        with st.expander("Capacity assumptions"):
+            st.json(capacity.assumptions_dict)
+            st.caption(capacity.disclaimer)
+
+    render_assumptions_panel()

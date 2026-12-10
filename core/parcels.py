@@ -26,7 +26,8 @@ _MAX_DEPTH = 14
 _ABUT_TOL_M = 0.5  # parcels this close to a feature are treated as touching it
 _NEAR_NOBUILD_M = 1.5
 
-_COLUMNS = ["parcel_id", "block_id", "land_use", "facility_type", "facility_name", "area_m2", "geometry"]
+_COLUMNS = ["parcel_id", "block_id", "land_use", "facility_type", "facility_name", "locked", "pin_floors", "area_m2",
+            "geometry"]
 
 # ---- Civic facilities -------------------------------------------------------
 CIVIC_USE = "civic"
@@ -445,8 +446,14 @@ def generate_parcels(
     road_half_widths: dict[str, float] | None = None,
     target_population: float | None = None,
     civic_counts: dict[str, int] | None = None,
+    locked: gpd.GeoDataFrame | None = None,
 ) -> gpd.GeoDataFrame:
     """Cut the site into labelled parcels.
+
+    ``locked`` holds user-placed footprints (see ``core.manual_edits.locked_footprints``). They are kept
+    exactly as given, with ``locked=True`` and their own land use and floors (``pin_floors``), and the
+    surrounding blocks are cut around them. Locked civic facilities count towards the required facility
+    numbers, so only the missing ones are added.
 
     With ``target_population`` the result also holds ``"civic"`` parcels (hospitals, police stations,
     schools; see ``civic_requirements``) taken from non-park parcels, preferably on arterials. Their
@@ -475,13 +482,24 @@ def generate_parcels(
     widths = {**DEFAULT_HALF_WIDTHS_M, **(road_half_widths or {})}
 
     row_m = road_right_of_way(roads_m, widths) if len(roads_m) else Polygon()
-    blocks = extract_blocks_metric(site_m, nobuild_m, row_m)
+    locked_rows: list[tuple[BaseGeometry, dict]] = []
+    if locked is not None and len(locked):
+        for _, lr in locked.to_crs(utm).iterrows():
+            if lr.geometry is not None and not lr.geometry.is_empty:
+                locked_rows.append((lr.geometry, {
+                    "land_use": lr["land_use"], "facility_type": lr.get("facility_type"),
+                    "facility_name": lr.get("facility_name"), "pin_floors": float(lr.get("floors") or 0),
+                }))
+    locked_m = unary_union([g for g, _ in locked_rows]) if locked_rows else None
+    # Blocks are cut around the user's footprints exactly as they are cut around no-build zones.
+    keep_clear = unary_union([g for g in (nobuild_m, locked_m) if g is not None and not g.is_empty] or [Polygon()])
+    blocks = extract_blocks_metric(site_m, keep_clear, row_m)
 
     rows = []
     for block_id, block in enumerate(blocks):
         for geom in subdivide_block(block, max_parcel_area_m2, min_parcel_area_m2):
             rows.append((block_id, geom))
-    if not rows:
+    if not rows and not locked_rows:
         return gpd.GeoDataFrame({c: [] for c in _COLUMNS[:-1]}, geometry=[], crs=4326)
 
     parcels_m = gpd.GeoDataFrame(
@@ -489,14 +507,32 @@ def generate_parcels(
     )
     arterial = roads_m[roads_m["road_class"] == "arterial"] if len(roads_m) else roads_m
     arterial_row = road_right_of_way(arterial, widths) if len(arterial) else None
-    labels = allocate_land_use(parcels_m, nobuild_m, arterial_row, shares)
-    if target_population is not None and target_population > 0:
-        labels, ftypes, fnames = assign_civic(parcels_m, labels, arterial_row, civic_requirements(target_population, civic_counts))
+    if rows:
+        labels = allocate_land_use(parcels_m, nobuild_m, arterial_row, shares)
+        if target_population is not None and target_population > 0:
+            required = civic_requirements(target_population, civic_counts)
+            for _, meta in locked_rows:  # placed facilities already count
+                if meta["land_use"] == CIVIC_USE and meta["facility_type"] in required:
+                    required[meta["facility_type"]] = max(0, required[meta["facility_type"]] - 1)
+            labels, ftypes, fnames = assign_civic(parcels_m, labels, arterial_row, required)
+        else:
+            ftypes = fnames = [None] * len(labels)
     else:
-        ftypes = fnames = [None] * len(labels)
+        labels, ftypes, fnames = [], [], []
     parcels_m["land_use"] = labels
     parcels_m["facility_type"] = ftypes
     parcels_m["facility_name"] = fnames
+    parcels_m["locked"] = False
+    parcels_m["pin_floors"] = float("nan")
+    if locked_rows:
+        extra = gpd.GeoDataFrame(
+            {"block_id": [-1] * len(locked_rows), "land_use": [m["land_use"] for _, m in locked_rows],
+             "facility_type": [m["facility_type"] for _, m in locked_rows],
+             "facility_name": [m["facility_name"] for _, m in locked_rows],
+             "locked": [True] * len(locked_rows), "pin_floors": [m["pin_floors"] for _, m in locked_rows]},
+            geometry=[g for g, _ in locked_rows], crs=utm,
+        )
+        parcels_m = pd.concat([parcels_m, extra], ignore_index=True) if len(parcels_m) else extra
     parcels_m["area_m2"] = parcels_m.geometry.area.round(3)
     parcels_m.insert(0, "parcel_id", range(len(parcels_m)))
     return parcels_m[_COLUMNS].to_crs(4326)

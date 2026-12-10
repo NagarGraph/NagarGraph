@@ -18,6 +18,12 @@ def labels(elements):
     return [e.label for e in elements]
 
 
+def compare_on(at):
+    """Scenario comparison lives in its own tab and runs when its toggle is switched on."""
+    at.toggle(key="w_compare").set_value(True).run()
+    return at
+
+
 def test_single_mode_renders_with_assumptions_panel():
     at = run_app()
     assert not at.exception
@@ -29,7 +35,7 @@ def test_single_mode_renders_with_assumptions_panel():
 
 def test_comparison_mode_renders_downloads_and_tradeoff_note():
     at = run_app()
-    at.sidebar.radio[0].set_value("Scenario comparison").run()
+    compare_on(at)
     assert not at.exception
     assert not at.error
     buttons = labels(at.get("download_button"))
@@ -100,7 +106,7 @@ def test_3d_toggle_and_camera_presets_in_single_mode():
 
 def test_3d_view_for_a_selected_comparison_scenario():
     at = run_app()
-    at.sidebar.radio[0].set_value("Scenario comparison").run()
+    compare_on(at)
     assert not at.exception
     next(r for r in at.radio if r.label == "Scenarios on map").set_value("C: Green-Priority Offset").run()
     next(r for r in at.radio if r.label == "Map view").set_value("3D City & Street View").run()
@@ -154,7 +160,7 @@ def test_season_tints_the_3d_basemap_and_changes_with_selection():
 
 def test_season_selector_in_comparison_matrix_and_alerts():
     at = run_app()
-    at.sidebar.radio[0].set_value("Scenario comparison").run()
+    compare_on(at)
     season_box(at).set_value("Monsoon (Heavy Rain)").run()
     assert not at.exception and not at.error
     index = list(at.dataframe[0].value.index)
@@ -169,6 +175,7 @@ def test_season_selector_in_comparison_matrix_and_alerts():
 
 
 CHIP_MONSOON = "Monsoon-resilient eco-town for 30,000 people with 30% parks"
+CHIP_MONSOON_LABEL = "Monsoon eco-town"
 
 
 def click(at, label):
@@ -177,11 +184,11 @@ def click(at, label):
 
 def test_apply_prompt_updates_every_sidebar_widget():
     at = run_app()
-    at.text_area(key="prompt_text").set_value(
+    at.text_input(key="prompt_text").set_value(
         "Eco-town for 50k people, 60% residential, 15% commercial, tight grid rotated 45 degrees, "
         "offset pattern, mid-rise, summer heat"
-    ).run()
-    click(at, "Apply Prompt")
+    )  # inside a form: committed by Apply
+    click(at, "Apply")
     assert not at.exception and not at.error
     ss = at.session_state
     assert ss["w_target_population"] == 50_000
@@ -201,9 +208,9 @@ def test_apply_prompt_updates_every_sidebar_widget():
 
 def test_example_chip_applies_immediately_and_fills_the_box():
     at = run_app()
-    click(at, CHIP_MONSOON)
+    click(at, CHIP_MONSOON_LABEL)
     assert not at.exception and not at.error
-    assert at.text_area(key="prompt_text").value == CHIP_MONSOON
+    assert at.text_input(key="prompt_text").value == CHIP_MONSOON
     ss = at.session_state
     assert ss["w_target_population"] == 30_000 and ss["w_green"] == 30
     assert [ss["w_residential"], ss["w_commercial"], ss["w_roads_pct"]] == [41, 12, 17]
@@ -223,16 +230,16 @@ def test_all_three_chips_exist_and_run_cleanly():
 def test_prompt_builds_on_manual_slider_changes():
     at = run_app()
     at.sidebar.slider(key="w_road_spacing").set_value(200).run()
-    at.text_area(key="prompt_text").set_value("30% parks").run()
-    click(at, "Apply Prompt")
+    at.text_input(key="prompt_text").set_value("30% parks")  # inside a form: committed by Apply
+    click(at, "Apply")
     assert at.session_state["w_road_spacing"] == 200  # untouched by a prompt that does not mention it
     assert at.session_state["w_green"] == 30
 
 
 def test_unrecognised_prompt_warns_and_changes_nothing():
     at = run_app()
-    at.text_area(key="prompt_text").set_value("make it nicer").run()
-    click(at, "Apply Prompt")
+    at.text_input(key="prompt_text").set_value("make it nicer")  # inside a form: committed by Apply
+    click(at, "Apply")
     assert not at.exception
     assert any("could not find any layout settings" in w.value for w in at.warning)
     assert at.session_state["w_target_population"] == 40_000
@@ -240,17 +247,106 @@ def test_unrecognised_prompt_warns_and_changes_nothing():
 
 def test_repeating_a_prompt_reports_nothing_new():
     at = run_app()
-    at.text_area(key="prompt_text").set_value("30% parks").run()
-    click(at, "Apply Prompt")
-    click(at, "Apply Prompt")
+    at.text_input(key="prompt_text").set_value("30% parks")  # inside a form: committed by Apply
+    click(at, "Apply")
+    click(at, "Apply")
     assert any("already in place" in i.value for i in at.info)
 
 
 def test_prompt_works_in_comparison_mode_and_api_key_box_is_optional():
     at = run_app()
-    at.sidebar.radio[0].set_value("Scenario comparison").run()
-    click(at, CHIP_MONSOON)
+    compare_on(at)
+    click(at, CHIP_MONSOON_LABEL)
     assert not at.exception and not at.error
     assert at.session_state["w_target_population"] == 30_000
     assert at.sidebar.text_input(key="llm_api_key_input").proto.type == 1  # TextInput.PASSWORD
     assert at.sidebar.text_input(key="llm_api_key_input").value == ""
+
+
+# ---- v3.0-A studio layout and manual pins ----------------------------------------------------------------
+
+KPI_LABELS = ["Est. Population", "Net FSI / FAR", "Green Coverage", "Climate Score"]
+TOWER = "Landmark Tower (12 floors)"
+
+
+def kpis(at):
+    return {m.label: m.value for m in at.metric if m.label in KPI_LABELS}
+
+
+def test_studio_layout_three_accordions_three_tabs_and_kpi_strip():
+    at = run_app()
+    assert not at.exception
+    assert [e.label for e in at.sidebar.expander] == [
+        "1. Site & Draw Boundary", "2. Road Grid & Zoning", "3. Civic & Engineering Scenarios",
+    ]
+    assert [t.label for t in at.tabs] == ["Live Canvas & KPIs", "Scenario Comparison", "Civil & FAR Breakdown"]
+    values = kpis(at)
+    assert list(values) == KPI_LABELS
+    assert values["Net FSI / FAR"] != "–" and values["Green Coverage"].endswith("%")
+    assert values["Climate Score"].endswith("/ 100")
+    # every control lives in the sidebar accordions, never loose in the sidebar
+    assert not at.sidebar.header
+
+
+def test_comparison_is_lazy_until_the_toggle_is_switched_on():
+    at = run_app()
+    assert not at.get("download_button")
+    assert at.toggle(key="w_compare").value is False
+
+
+def test_manual_pin_changes_the_layout_and_locks_a_tower():
+    base = run_app()
+    at = run_app()
+    at.session_state["manual_pins"] = [{"lon": 79.008, "lat": 21.1075, "brush": TOWER}]
+    at.run()
+    assert not at.exception
+    assert kpis(at)["Est. Population"] != kpis(base)["Est. Population"]  # the layout adapted around the tower
+    assert any(f"{TOWER} x 1" in c.value for c in at.caption)
+    assert not any("pin note" in label for label in labels(at.expander))  # the pin was accepted
+
+
+def test_pin_outside_the_site_is_reported_not_crashing():
+    at = run_app()
+    at.session_state["manual_pins"] = [{"lon": 10.0, "lat": 10.0, "brush": "School"}]
+    at.run()
+    assert not at.exception
+    assert any("pin note" in label for label in labels(at.expander))
+
+
+def test_clear_manual_pins_button_empties_the_pins_and_bumps_the_map():
+    at = run_app()
+    at.session_state["manual_pins"] = [{"lon": 79.008, "lat": 21.1075, "brush": "School"}]
+    at.run()
+    epoch = at.session_state["map_epoch"]
+    next(b for b in at.button if b.label == "Clear Manual Pins").click().run()
+    assert at.session_state["manual_pins"] == []
+    assert at.session_state["map_epoch"] == epoch + 1
+
+
+def test_pin_by_coordinates_adds_a_pin_with_the_selected_brush():
+    at = run_app()
+    at.selectbox(key="w_brush").set_value("Hospital").run()
+    at.checkbox(key="w_pin_by_coords").set_value(True).run()
+    at.number_input(key="w_pin_lat").set_value(21.1045)
+    at.number_input(key="w_pin_lon").set_value(79.005)
+    next(b for b in at.button if b.label == "Add pin").click().run()
+    assert at.session_state["manual_pins"] == [{"lon": 79.005, "lat": 21.1045, "brush": "Hospital"}]
+
+
+def test_draw_on_map_shows_a_blank_canvas_then_use_drawn_boundary_switches_the_site():
+    at = run_app()
+    at.radio(key="w_site_source").set_value("Draw on map").run()
+    assert not at.exception
+    assert any("Draw your site" in i.value for i in at.info)
+    assert not at.metric  # nothing is analysed until a boundary exists
+    at.session_state["pending_boundary"] = {
+        "type": "Polygon",
+        "coordinates": [[[79.0, 21.1], [79.006, 21.1], [79.006, 21.105], [79.0, 21.105], [79.0, 21.1]]],
+    }
+    at.run()
+    next(b for b in at.button if b.label == "Use Drawn Boundary").click().run()
+    assert not at.exception
+    assert at.session_state["drawn_site"]["type"] == "Polygon"
+    assert "pending_boundary" not in at.session_state
+    assert kpis(at)  # the drawn site was analysed
+    assert at.radio(key="w_site_source").value == "Draw on map"

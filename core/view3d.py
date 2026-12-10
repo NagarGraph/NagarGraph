@@ -60,6 +60,8 @@ CIVIC_COLORS = {
     "hospital": ([200, 16, 46, 255], [255, 255, 255, 255]),
     "police": ([20, 40, 110, 255], [212, 175, 55, 255]),
     "school": ([13, 148, 136, 255], [204, 251, 241, 255]),
+    "transit": ([124, 58, 237, 255], [255, 255, 255, 255]),  # user-placed transit hub: violet / white
+    "utility": ([100, 116, 139, 255], [250, 204, 21, 255]),  # utility yard / STP: slate / yellow
 }
 GYM_COLOR = [37, 99, 168, 255]  # court-blue pad
 GYM_LINE_COLOR = [255, 255, 255, 255]  # white court markings

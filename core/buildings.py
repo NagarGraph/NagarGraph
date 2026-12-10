@@ -19,7 +19,7 @@ CONCEPTUAL_DISCLAIMER = (
 )
 BUILDABLE_USES = ("residential", "commercial")
 CIVIC_USE = "civic"
-CIVIC_FLOORS = {"hospital": 5, "police": 2, "school": 3}  # storeys of each civic facility (not in the capacity estimate)
+CIVIC_FLOORS = {"hospital": 5, "police": 2, "school": 3, "transit": 2, "utility": 1}  # storeys of each civic facility (not in the capacity estimate)
 FLOOR_HEIGHT_M = 3.2  # storey height used for 3D extrusion and height-based heuristics
 
 
@@ -68,6 +68,11 @@ def _largest(geom: BaseGeometry) -> Polygon | None:
     return max(polys, key=lambda p: p.area) if polys else None
 
 
+def _is_locked(value) -> bool:
+    """True for a real True/1 (NaN and None, as found in re-imported files, are not locked)."""
+    return value is True or (value == 1 and value == value)
+
+
 def _footprint(parcel: Polygon, a: BuildingAssumptions) -> Polygon | None:
     inset = _largest(parcel.buffer(-a.setback_m, join_style="mitre"))
     if inset is None or inset.area < a.min_footprint_m2:
@@ -94,7 +99,7 @@ def generate_buildings(
     """
     a = assumptions or BuildingAssumptions()
     cols = ["building_id", "parcel_id", "land_use", "facility_type", "facility_name", "floors",
-            "footprint_area_m2", "floor_area_m2"]
+            "footprint_area_m2", "floor_area_m2", "locked"]
     if len(parcels_gdf) == 0:
         return gpd.GeoDataFrame({c: [] for c in cols}, geometry=[], crs=4326)
     utm = estimate_utm_crs(parcels_gdf)
@@ -105,13 +110,20 @@ def generate_buildings(
         civic = p["land_use"] == CIVIC_USE
         if p["land_use"] not in BUILDABLE_USES and not civic:
             continue
-        fp = _footprint(p.geometry, a)
-        if fp is None:
-            continue
+        locked = _is_locked(p.get("locked"))
         ftype = p.get("facility_type") if civic else None
-        if civic and ftype not in CIVIC_FLOORS:
-            continue
-        floors = CIVIC_FLOORS[ftype] if civic else floors_for[p["land_use"]]
+        if locked:  # a user-placed structure: the footprint is the building, with its own floor count
+            fp = _largest(p.geometry)
+            floors = int(p.get("pin_floors") or 0)
+            if fp is None or floors < 1:
+                continue
+        else:
+            fp = _footprint(p.geometry, a)
+            if fp is None:
+                continue
+            if civic and ftype not in CIVIC_FLOORS:
+                continue
+            floors = CIVIC_FLOORS[ftype] if civic else floors_for[p["land_use"]]
         area = fp.area
         rows.append(
             {
@@ -123,6 +135,7 @@ def generate_buildings(
                 "floors": floors,
                 "footprint_area_m2": round(area, 3),
                 "floor_area_m2": round(area * floors, 3),
+                "locked": locked,
             }
         )
         geoms.append(fp)

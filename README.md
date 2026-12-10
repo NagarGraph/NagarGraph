@@ -97,6 +97,21 @@ Malformed files produce a plain-language message in the app rather than a stack 
 
 Full field-by-field format: [docs/SCOPE_AND_CONTRACT.md](docs/SCOPE_AND_CONTRACT.md).
 
+## Studio layout and manual placement (v3.0)
+
+The app is a map-first studio: a prompt bar and three quick presets on top, three sidebar accordions
+(**1. Site & Draw Boundary**, **2. Road Grid & Zoning**, **3. Civic & Engineering Scenarios**), a 650 px 2D / 3D map
+with a four-number KPI strip (Est. Population, Net FSI / FAR, Green Coverage, Climate Score), and three tabs
+(**Live Canvas & KPIs**, **Scenario Comparison**, **Civil & FAR Breakdown**).
+
+- **Draw a site:** choose *Draw on map* as the site source, use the polygon tool, then press **Use Drawn Boundary**.
+- **Place structures:** pick an *Architect Brush* (Hospital, Police/Fire Station, School, Transit Hub, Utility Yard / STP,
+  Landmark Tower (12 floors), Park Pocket, No-Build Zone) and click the marker tool on the 2D map. Pins are kept in
+  `st.session_state["manual_pins"]`; **Clear Manual Pins** and **Undo last pin** remove them. A coordinate fallback is in
+  the same accordion.
+- Each pin is a **locked** footprint centred on the click. Roads and blocks are generated around it, its land use and
+  floors are never changed, and no procedural building overlaps it (`core/manual_edits.py`).
+
 ## Metrics at a glance
 
 | Metric | Definition |
@@ -114,6 +129,7 @@ The same text is available inside the app under **Assumptions, Formulas & Limita
 
 ```
 app.py                      Streamlit app (single scenario and scenario comparison)
+core/manual_edits.py        Architect brushes, locked pin footprints, drawn-boundary helpers
 core/validation.py          GeoJSON loading, validation, clipping, net area
 core/roads.py               Road network patterns and clipping
 core/parcels.py             Blocks, parcel subdivision, land-use allocation
