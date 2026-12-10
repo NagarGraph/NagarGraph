@@ -182,6 +182,10 @@ def click(at, label):
     next(b for b in at.button if b.label == label).click().run()
 
 
+def pillboxes(at):
+    return [m.value for m in at.markdown if "ng-pillbox" in m.value and "<div" in m.value]
+
+
 def test_apply_prompt_updates_every_sidebar_widget():
     at = run_app()
     at.text_input(key="prompt_text").set_value(
@@ -201,8 +205,8 @@ def test_apply_prompt_updates_every_sidebar_widget():
     assert at.sidebar.number_input(key="w_target_population").value == 50_000
     assert at.sidebar.selectbox(key="w_season").value == "Summer (Peak Heat)"
     assert any("sum to 100%" in s.value for s in at.sidebar.success)
-    # confirmation lists what changed
-    assert any("Set target population to 50,000" in s.value for s in at.success)
+    # the pill box lists what changed
+    assert any("Population: 40,000 &rarr; 50,000" in m for m in pillboxes(at))
     assert any("Layout updated" in t.value for t in at.toast)
 
 
@@ -241,7 +245,10 @@ def test_unrecognised_prompt_warns_and_changes_nothing():
     at.text_input(key="prompt_text").set_value("make it nicer")  # inside a form: committed by Apply
     click(at, "Apply")
     assert not at.exception
-    assert any("could not find any layout settings" in w.value for w in at.warning)
+    boxes = pillboxes(at)
+    assert len(boxes) == 1 and "Mode: Built-in Rule Parser" in boxes[0] and "No setting changed" in boxes[0]
+    assert "already in place" not in boxes[0]
+    assert any("Try a population" in c.value for c in at.caption)  # example prompts are suggested
     assert at.session_state["w_target_population"] == 40_000
 
 
@@ -250,7 +257,7 @@ def test_repeating_a_prompt_reports_nothing_new():
     at.text_input(key="prompt_text").set_value("30% parks")  # inside a form: committed by Apply
     click(at, "Apply")
     click(at, "Apply")
-    assert any("already in place" in i.value for i in at.info)
+    assert any("No setting changed (those values were already in place)" in m for m in pillboxes(at))
 
 
 def test_prompt_works_in_comparison_mode_and_api_key_box_is_optional():
@@ -265,7 +272,7 @@ def test_prompt_works_in_comparison_mode_and_api_key_box_is_optional():
 
 # ---- v3.0-A studio layout and manual pins ----------------------------------------------------------------
 
-KPI_LABELS = ["Est. Population", "Net FSI / FAR", "Green Coverage", "Climate Score"]
+KPI_LABELS = ["Est. Population", "Building Density (FSI)", "Green Coverage", "Climate Score"]
 TOWER = "Landmark Tower (12 floors)"
 
 
@@ -282,7 +289,7 @@ def test_studio_layout_three_accordions_three_tabs_and_kpi_strip():
     assert [t.label for t in at.tabs] == ["Live Canvas & KPIs", "Scenario Comparison", "Civil & FAR Breakdown"]
     values = kpis(at)
     assert list(values) == KPI_LABELS
-    assert values["Net FSI / FAR"] != "–" and values["Green Coverage"].endswith("%")
+    assert values["Building Density (FSI)"] != "–" and values["Building Density (FSI)"].endswith("×") and values["Green Coverage"].endswith("%")
     assert values["Climate Score"].endswith("/ 100")
     # every control lives in the sidebar accordions, never loose in the sidebar
     assert not at.sidebar.header
@@ -379,7 +386,7 @@ def test_archetype_picker_lives_in_the_third_accordion_and_changes_the_layout():
     assert not at.exception and not at.error
     tod = kpis(at)
     assert int(tod["Est. Population"].replace(",", "")) > 1.2 * int(base["Est. Population"].replace(",", ""))
-    assert float(tod["Net FSI / FAR"]) > float(base["Net FSI / FAR"])
+    assert float(tod["Building Density (FSI)"].rstrip("×")) > float(base["Building Density (FSI)"].rstrip("×"))
     assert any("Masterplan archetype: Transit-Oriented Development" in s.value for s in at.subheader)
     towers = next(m for m in at.metric if m.label.startswith("Towers"))
     assert int(towers.value) > 20
@@ -464,3 +471,43 @@ def test_2d_map_carries_the_weather_overlay_without_errors():
         at.selectbox(key="w_season").set_value(label).run()
         assert not at.exception and not at.error
         assert len(at.get("deck_gl_json_chart")) == 0 and banners(at)
+
+
+# ---- v3.0-C: inspector, themes and prompt pill box ---------------------------------------------------------
+
+THEME_OPTIONS = ["Architectural Maquette (Daylight)", "Dark GIS Blueprint"]
+INSPECTOR_BADGES = ["Good", "Moderate", "High Risk", "Low Flood Risk", "Moderate Flood Risk", "High Runoff Risk"]
+
+
+def test_3d_theme_radio_has_two_options_and_blueprint_gives_a_dark_basemap():
+    import json
+
+    at = go_3d(run_app())
+    theme = at.radio(key="single_theme")
+    assert theme.label == "3D Visual Theme" and theme.options == THEME_OPTIONS
+    assert theme.value == THEME_OPTIONS[0]
+    light = json.loads(at.get("deck_gl_json_chart")[0].proto.json)["mapStyle"]
+    at.radio(key="single_theme").set_value("Dark GIS Blueprint").run()
+    assert not at.exception and not at.error
+    dark = json.loads(at.get("deck_gl_json_chart")[0].proto.json)["mapStyle"]
+    assert "dark" in str(dark).lower() and dark != light
+
+
+def test_plot_and_parcel_inspector_shows_three_cards_with_status_badges():
+    at = run_app()
+    assert not at.exception
+    assert any("Plot & Parcel Inspector" in h.value for h in at.subheader)
+    cards = [m.value for m in at.markdown if 'class="ng-card"' in m.value]
+    assert len(cards) == 3
+    for card in cards:
+        assert any(f">{badge}<" in card for badge in INSPECTOR_BADGES)
+
+
+def test_prompt_pill_box_shows_mode_changes_and_the_unapplied_location_note():
+    at = run_app()
+    at.text_input(key="prompt_text").set_value("50k people, 30% parks near the lake")
+    click(at, "Apply")
+    assert not at.exception and not at.error
+    boxes = pillboxes(at)
+    assert len(boxes) == 1
+    assert "Built-in Rule Parser" in boxes[0] and "Population" in boxes[0] and "near the lake" in boxes[0]

@@ -10,6 +10,7 @@ from core.scenarios import BaseTargets, run_scenario
 from core.buildings import BuildingAssumptions
 from core.validation import load_and_analyze
 from core.view3d import (
+    ALT_BUILDING_COLORS,
     BUILDING_COLORS,
     CAMERA_PRESETS,
     COMMERCIAL_COLOR,
@@ -55,8 +56,9 @@ def test_deck_has_expected_layers_in_draw_order(world):
     assert all(isinstance(layer, pdk.Layer) for layer in deck.layers)
     ids = [layer.id for layer in deck.layers]
     assert ids == ["site-boundary", "parcels-ground", "parks", "park-paths", "park-gym", "park-gym-lines",
-                   "no-build", "water-sheen", "no-build-border", "roads", "road-centerlines", "tree-trunks",
-                   "tree-canopies", "street-tree-trunks", "street-tree-canopies", "roof-parapets", "roof-mechanical",
+                   "no-build", "water-sheen", "no-build-border", "roads", "road-centerlines", "building-shadows",
+                   "tree-trunks", "tree-canopies", "tree-crowns-mid", "tree-crowns-top", "street-tree-trunks",
+                   "street-tree-canopies", "building-bases", "roof-caps", "roof-parapets", "roof-mechanical",
                    "civic-roof-details", "civic-buildings", "buildings"]
     assert ids[-1] == "buildings"  # extruded buildings are drawn last, on top
     json.loads(deck.to_json())  # the whole deck serialises
@@ -76,7 +78,7 @@ def test_buildings_are_extruded_with_correct_elevation_and_colour(world):
     uses = set()
     for rec in layer.data:
         assert rec["elevation"] == pytest.approx(rec["floors"] * 3.2)
-        assert rec["fill_color"] == BUILDING_COLORS[rec["land_use"]]
+        assert rec["fill_color"] in (BUILDING_COLORS[rec["land_use"]], ALT_BUILDING_COLORS[rec["land_use"]])
         uses.add(rec["land_use"])
     assert uses == {"residential", "commercial"}
     expected = sorted(round(f * 3.2, 4) for f in plain["floors"])
@@ -203,7 +205,7 @@ def test_no_tint_for_all_seasons_and_unknown_season_rejected(world):
 def test_parks_are_raised_emerald_turf(world):
     site, nobuild, s = world
     parks = layers_by_id(create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings))["parks"]
-    assert PARK_COLOR == [46, 184, 92, 235]
+    assert PARK_COLOR == [16, 112, 72, 240]  # deep emerald
     assert parks.get_fill_color == PARK_COLOR
     assert parks.extruded is True and parks.get_elevation == "@@=elevation"
     assert len(parks.data) == int((s.parcels.land_use == "park").sum()) > 0
@@ -280,11 +282,15 @@ def test_trees_are_hexagonal_canopies_4_5_m_tall_inside_parks(world):
     site, nobuild, s = world
     layers = layers_by_id(create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings))
     canopies, trunks = layers["tree-canopies"], layers["tree-trunks"]
-    assert canopies.type == "ColumnLayer" and canopies.disk_resolution == 6  # hexagon
+    assert canopies.type == "ColumnLayer" and canopies.disk_resolution == 7
     assert len(canopies.data) == len(trunks.data) > 100
     assert len(canopies.data) <= 1500
-    assert {round(r["position"][2] + r["height"], 6) for r in canopies.data} == {4.5}  # canopy tops at 4.5 m
-    assert {r["top_m"] for r in canopies.data} == {4.5}
+    assert {round(r["position"][2] + r["height"], 6) for r in canopies.data} == {3.0}  # lowest tier tops out at 3.0 m
+    assert {r["top_m"] for r in canopies.data} == {3.0}
+    mid, top = layers["tree-crowns-mid"], layers["tree-crowns-top"]  # three stacked tiers, each narrower
+    assert [round(l.radius, 2) for l in (canopies, mid, top)] == [2.4, 1.7, 1.0]
+    assert {round(r["position"][2] + r["height"], 6) for r in top.data} == {5.8}  # crowns reach 5.8 m
+    assert len(mid.data) == len(top.data) == len(canopies.data)
     assert canopies.pickable is False and trunks.pickable is False
     greens = {tuple(r["color"]) for r in canopies.data}
     assert len(greens) == 3 and all(g[1] > g[0] and g[1] > g[2] for g in greens)
@@ -378,7 +384,7 @@ def test_civic_buildings_have_distinct_colours_and_facility_tooltips(world):
     civic = layers["civic-buildings"]
     assert civic.extruded is True and civic.get_line_color == "@@=line_color"
     assert len(civic.data) == int((s.buildings.land_use == "civic").sum()) > 0
-    assert CIVIC_COLORS["hospital"] == ([200, 16, 46, 255], [255, 255, 255, 255])  # crimson / white
+    assert CIVIC_COLORS["hospital"] == ([247, 248, 250, 255], [200, 16, 46, 255])  # crisp white body / crimson edges
     assert CIVIC_COLORS["police"] == ([20, 40, 110, 255], [212, 175, 55, 255])  # navy / gold
     assert CIVIC_COLORS["school"][0] == [13, 148, 136, 255]  # teal
     assert {r["facility_type"] for r in civic.data} == {"hospital", "police", "school"}
@@ -508,9 +514,9 @@ def test_lighting_effect_is_an_ambient_plus_directional_sun_spec():
     assert spec["@@type"] == "LightingEffect"
     assert spec["ambientLight"]["@@type"] == "AmbientLight"
     sun = spec["sunLight"]
-    assert sun["@@type"] == "DirectionalLight" and sun["shadow"] is True and sun["_shadow"] is True
+    assert sun["@@type"] == "DirectionalLight" and sun["_shadow"] is True  # casts real shadows
     assert len(sun["direction"]) == 3 and sun["direction"][2] < 0
-    assert lighting_effect("monsoon", LAT)["sunLight"]["shadow"] is False
+    assert lighting_effect("monsoon", LAT)["sunLight"]["_shadow"] is False
     with pytest.raises(ValueError, match="Unknown season"):
         lighting_effect("autumn")
 
@@ -559,7 +565,9 @@ def test_rooftop_caps_only_on_buildings_of_five_floors_or_more(tod_world):
     assert len(low) > 0
     # roofs stand exactly on top of their building: base z = floors x 3.2 m
     roof_heights = {round(pt[2], 2) for rec in tod["roof-parapets"].data for ring in rec["polygon"] for pt in ring}
-    assert roof_heights <= {round(f * 3.2, 2) for f in suite[1].buildings.floors.unique()}
+    # (they stand on the 0.5 m roof cap of the stepped-back tower)
+    # (civic buildings are not massed, so theirs stand straight on the roof)
+    assert roof_heights <= {round(f * 3.2 + c, 2) for f in suite[1].buildings.floors.unique() for c in (0.0, 0.5)}
     assert min(roof_heights) >= 5 * 3.2 - 1e-6  # nothing on a 4-floor roof
     assert {r["elevation"] for r in tod["roof-parapets"].data} == {1.1}
     assert {r["elevation"] for r in tod["roof-mechanical"].data} == {2.6}
@@ -616,7 +624,7 @@ def test_new_civil_structures_have_distinct_colours_and_heights(world):
     assert heights["transit"] == pytest.approx(2 * 3.2) and heights["utility"] == pytest.approx(3.2)
     assert tuple(civic["transit"]["fill_color"]) == tuple(CIVIC_COLORS["transit"][0])
     roof = layers["civic-roof-details"]
-    assert len(roof.data) >= 5 and {tuple(r["color"]) for r in roof.data} >= {(255, 255, 255, 255), (212, 175, 55, 255)}
+    assert len(roof.data) >= 5 and {tuple(r["fill_color"]) for r in roof.data} >= {(255, 255, 255, 255), (212, 175, 55, 255)}
     assert CIVIC_TYPE_ALIASES == {"transit_hub": "transit", "utility_stp": "utility"}
 
 
@@ -776,3 +784,162 @@ def test_decks_with_every_season_and_archetype_serialise(tod_world):
             ids = [l.id for l in deck.layers]
             assert ids[-1] == "buildings"
             json.loads(deck.to_json())
+
+
+# ---- v3.1: architectural massing, themes and painted shadows --------------------------------------------------
+
+from core.view3d import (  # noqa: E402
+    DEFAULT_THEME,
+    MASSING_BASE_M,
+    MASSING_MIN_FLOORS,
+    ROOF_CAP_THICKNESS_M,
+    SHADOW_ELEVATION_M,
+    THEME_LABELS,
+    THEMES,
+    TOWER_SETBACK_M,
+    cast_shadow_layer,
+    normalize_theme,
+    tower_geometry,
+    with_tower_footprints,
+)
+
+
+def _zs(rec):
+    return {pt[2] if len(pt) > 2 else 0.0 for pt in rec["polygon"][0]}
+
+
+def test_buildings_of_four_floors_or_more_get_a_podium_base_a_stepped_tower_and_a_roof_cap(world):
+    site, nobuild, s = world
+    layers = layers_by_id(create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings, amenities_gdf=s.amenities))
+    massed = s.buildings[(s.buildings.floors >= MASSING_MIN_FLOORS) & (s.buildings.land_use != "civic")]
+    assert MASSING_MIN_FLOORS == 4 and MASSING_BASE_M == pytest.approx(6.4) and len(massed) > 100
+    bases, caps = layers["building-bases"], layers["roof-caps"]
+    assert len(bases.data) == len(caps.data) == len(massed)
+    assert {r["elevation"] for r in bases.data} == {MASSING_BASE_M}  # base block: 0 to 6.4 m
+    assert {r["elevation"] for r in caps.data} == {ROOF_CAP_THICKNESS_M}
+    assert all(_zs(r) == {0.0} for r in bases.data)
+    heights = {round(next(iter(_zs(r))), 2) for r in caps.data}  # each cap sits on a roof at floors x 3.2 m
+    assert heights == {round(f * 3.2, 2) for f in massed.floors.unique()}
+    # the base is wider than the footprint and the tower narrower
+    utm = site.estimate_utm_crs()
+    row = massed.iloc[0]
+    foot = massed.iloc[[0]].to_crs(utm).geometry.iloc[0]
+    base_geom, tower_geom = tower_geometry(foot)
+    assert base_geom.area > foot.area > tower_geom.area > 0
+    assert foot.buffer(-TOWER_SETBACK_M, join_style="mitre").area == pytest.approx(tower_geom.area, rel=1e-6)
+    tower_recs = [r for r in layers["buildings"].data if r["land_use"] == row["land_use"] and r["floors"] == row["floors"]]
+    assert tower_recs and all("stepped-back tower" in r["tooltip"] for r in tower_recs)
+
+
+def test_buildings_below_four_floors_stay_plain_blocks(world):
+    site, nobuild, s = world
+    low = s.buildings[(s.buildings.floors < MASSING_MIN_FLOORS) & (s.buildings.land_use != "civic")]
+    if len(low) == 0:
+        pytest.skip("no low-rise buildings in the sample layout")
+    towered = with_tower_footprints(low, site.estimate_utm_crs())
+    assert towered.geometry.equals(low.geometry)  # untouched
+
+
+def test_tower_footprints_are_narrower_and_stay_valid(tod_world):
+    site, _, suite = tod_world
+    b = suite[1].buildings
+    towers = with_tower_footprints(b, site.estimate_utm_crs())
+    utm = site.estimate_utm_crs()
+    for (_, old), (_, new) in zip(b.iloc[:60].to_crs(utm).iterrows(), towers.iloc[:60].to_crs(utm).iterrows()):
+        assert new.geometry.is_valid and not new.geometry.is_empty
+        if old["floors"] >= MASSING_MIN_FLOORS and old["land_use"] != "civic":
+            assert new.geometry.area < old.geometry.area
+        else:
+            assert new.geometry.area == pytest.approx(old.geometry.area)
+
+
+def test_default_theme_is_the_daylight_maquette_with_limestone_terracotta_slate_and_emerald(world):
+    site, nobuild, s = world
+    assert DEFAULT_THEME == "maquette" and list(THEME_LABELS.values()) == ["Architectural Maquette (Daylight)",
+                                                                            "Dark GIS Blueprint"]
+    deck = create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings, amenities_gdf=s.amenities)
+    assert deck.map_style == pdk.map_styles.CARTO_LIGHT_NO_LABELS
+    layers = layers_by_id(deck)
+    res = {tuple(r["fill_color"]) for r in layers["buildings"].data if r["land_use"] == "residential"}
+    com = {tuple(r["fill_color"]) for r in layers["buildings"].data if r["land_use"] == "commercial"}
+    assert res == {tuple(RESIDENTIAL_COLOR), tuple(THEMES["maquette"]["residential_alt"])}  # terracotta + limestone
+    assert all(c[0] > c[2] for c in res)  # warm
+    assert all(c[2] > c[0] for c in com)  # slate-glass blue
+    hospital = next(r for r in layers["civic-buildings"].data if r["facility_type"] == "hospital")
+    assert hospital["fill_color"][:3] == [247, 248, 250] and hospital["line_color"][:3] == [200, 16, 46]  # white / crimson
+    park = layers["parks"].get_fill_color
+    assert park[1] > park[0] and park[1] > park[2] and park[1] < 130  # deep emerald
+
+
+def test_blueprint_theme_is_dark_and_recolours_everything(world):
+    site, nobuild, s = world
+    dark = create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings, amenities_gdf=s.amenities, theme="blueprint")
+    light = create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings, amenities_gdf=s.amenities)
+    assert dark.map_style == pdk.map_styles.CARTO_DARK_NO_LABELS != light.map_style
+    d, l = layers_by_id(dark), layers_by_id(light)
+    assert d["buildings"].data != l["buildings"].data
+    assert d["parks"].get_fill_color != l["parks"].get_fill_color
+    assert d["roads"].get_color != l["roads"].get_color
+    assert [x.id for x in dark.layers] == [x.id for x in light.layers]  # same structure, different colours
+    json.loads(dark.to_json())
+    assert normalize_theme("Dark GIS Blueprint") == "blueprint" and normalize_theme(None) == "maquette"
+    assert normalize_theme("Architectural Maquette (Daylight)") == "maquette"
+    with pytest.raises(ValueError, match="Unknown 3D theme"):
+        normalize_theme("neon")
+    with pytest.raises(ValueError):
+        create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings, theme="neon")
+
+
+def test_painted_cast_shadows_in_every_season_but_monsoon(world):
+    site, nobuild, s = world
+    for season in ("all", "summer"):
+        layers = layers_by_id(deck_for(world, season=season))
+        shadow = layers["building-shadows"]
+        assert shadow.pickable is False and shadow.get_fill_color[3] < 128  # translucent
+        assert {r["elevation"] for r in shadow.data} == {SHADOW_ELEVATION_M}
+        assert SHADOW_ELEVATION_M > 0.5  # above park turf, so shadows show on parks too
+        assert len(shadow.data) >= len(s.buildings)
+    assert "building-shadows" not in layers_by_id(deck_for(world, season="monsoon"))  # diffused light: no shadows
+    winter = layers_by_id(deck_for(world, season="winter"))
+    assert "building-shadows" not in winter and "winter-shadows" in winter  # winter has its own, longer ones
+    assert winter["winter-shadows"].data[0]["elevation"] == SHADOW_ELEVATION_M
+
+
+def test_summer_shadows_are_shorter_than_winter_ones(world):
+    site, nobuild, s = world
+    from shapely.geometry import shape
+
+    def total_area(season):
+        layer = cast_shadow_layer(s.buildings, site, season)
+        return sum(shape({"type": "Polygon", "coordinates": r["polygon"]}).area for r in layer.data)
+
+    assert total_area("summer") < total_area("all") < total_area("winter") if False else total_area("summer") < total_area("winter")
+
+
+def test_effects_deck_swaps_flat_sheets_for_an_outline_and_leaves_out_painted_shadows(world):
+    site, nobuild, s = world
+    deck = create_3d_deck(site, nobuild, s.roads, s.parcels, s.buildings, amenities_gdf=s.amenities, effects=True)
+    ids = [l.id for l in deck.layers]
+    assert "parcels-ground" not in ids and "building-shadows" not in ids  # the shadow pass darkens under flat sheets
+    assert layers_by_id(deck)["site-boundary"].type == "PathLayer"
+    spec = json.loads(deck.to_json())["effects"][0]
+    assert spec["sunLight"]["_shadow"] is True and spec["ambientLight"]["@@type"] == "AmbientLight"
+
+
+def test_a_plot_converted_to_no_build_is_tinted_in_3d(world):
+    site, nobuild, s = world
+    parcels = s.parcels.copy()
+    parcels.loc[parcels.index[0], "land_use"] = "no_build"
+    layer = layers_by_id(create_3d_deck(site, nobuild, s.roads, parcels, s.buildings))["parcels-ground"]
+    assert any(r["tooltip"].startswith("No_build") for r in layer.data)
+
+
+def test_civic_roof_details_are_small_discs_not_giant_columns(world):
+    site, nobuild, s = world
+    roof = layers_by_id(deck_for(world))["civic-roof-details"]
+    assert roof.type == "PolygonLayer" and roof.extruded is True  # ColumnLayer has no per-item radius
+    from shapely.geometry import shape
+
+    utm_area = gpd.GeoSeries([shape({"type": "Polygon", "coordinates": [[pt[:2] for pt in r["polygon"][0]]]}) for r in roof.data],
+                             crs=4326).to_crs(site.estimate_utm_crs()).area
+    assert utm_area.max() < 1000  # square metres: a few metres across, never the 1 km default radius

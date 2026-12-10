@@ -740,6 +740,118 @@ def merge_extractions(rules: Extraction, llm: Extraction) -> Extraction:
 # ---- Public API ------------------------------------------------------------
 
 
+RULE_MODE, LLM_MODE = "Built-in Rule Parser", "LLM AI Mode"
+
+# Settings shown as "Label: before -> after" in the interpretation box: key -> (label, formatter)
+_PERCENT = lambda v: f"{v}%"  # noqa: E731
+BEFORE_AFTER_FIELDS = {
+    "target_population": ("Population", lambda v: f"{int(v):,}"),
+    "residential_pct": ("Residential", _PERCENT),
+    "commercial_pct": ("Commercial", _PERCENT),
+    "park_pct": ("Parks", _PERCENT),
+    "roads_pct": ("Roads and utilities", _PERCENT),
+    "road_pattern": ("Road pattern", lambda v: str(v).replace("_", " ")),
+    "road_spacing_m": ("Road spacing", lambda v: f"{v} m"),
+    "road_angle_deg": ("Road angle", lambda v: f"{v}°"),
+    "residential_floors": ("Residential floors", str),
+    "commercial_floors": ("Commercial floors", str),
+    "hospitals": ("Hospitals", lambda v: "automatic" if not v else str(v)),
+    "police": ("Police stations", lambda v: "automatic" if not v else str(v)),
+    "schools": ("Schools", lambda v: "automatic" if not v else str(v)),
+    "gym_parks": ("Park gyms", lambda v: "on" if v else "off"),
+    "avoid_highways": ("Protect highways and rivers", lambda v: "on" if v else "off"),
+    "season": ("Season", lambda v: SEASON_NAMES.get(v, str(v))),
+}
+
+
+def before_after(old_targets: dict | None, new_targets: dict) -> list[tuple[str, str, str]]:
+    """``(label, before, after)`` for every setting the prompt changed."""
+    old = normalize_targets(old_targets)
+    rows = []
+    for key, (label, fmt) in BEFORE_AFTER_FIELDS.items():
+        if old.get(key) != new_targets.get(key):
+            rows.append((label, fmt(old[key]), fmt(new_targets[key])))
+    return rows
+
+
+# ---- Words the parser did not understand ------------------------------------------------------------------
+
+
+def _all_patterns() -> list[re.Pattern]:
+    """Every compiled pattern the rule parser uses (module level, including those in lists and dicts)."""
+    found: list[re.Pattern] = []
+
+    def visit(obj):
+        if isinstance(obj, re.Pattern):
+            found.append(obj)
+        elif isinstance(obj, dict):
+            for v in obj.values():
+                visit(v)
+        elif isinstance(obj, (list, tuple)):
+            for v in obj:
+                visit(v)
+
+    for name, value in list(globals().items()):
+        if name.startswith("_") and not name.startswith("__"):
+            visit(value)
+    return found
+
+
+_FILLER_WORDS = set("""a an the and or but with without for of to in on at by from as is are be been being it its this that
+these those i we you they me us my our your their please can could would should will shall let lets make makes made want
+wants need needs like love give get set put have has had do does don't dont just also then so very really more most some any
+all each every into onto over under about around up out if when where which who what how not no yes ok okay thanks thank
+design build create plan generate show use using used add keep new town city neighborhood neighbourhood layout area site
+land zone zones place plot plots there here than too much many few lot lots bit little kind sort type
+grid grids block blocks street streets road roads network wide wider tight tighter narrow large small big hub center centre
+suburban suburb urban eco village district community resilient oriented focused based friendly style type mixed""".split())
+LOCATION_PHRASE = re.compile(
+    r"\b(?:near|next\s+to|beside|close\s+to|adjacent\s+to|around|along|opposite|behind|facing|by)\s+"
+    r"(?:the\s+|a\s+|an\s+|my\s+|our\s+)?[a-z][\w'-]*(?:\s+(?!and\b|or\b|with\b|for\b)[a-z][\w'-]*)?", re.IGNORECASE)
+WORD_TOKEN = re.compile(r"[A-Za-z][A-Za-z'-]*")
+MAX_UNRECOGNIZED = 6
+
+
+def unrecognized_notes(prompt_text: str) -> list[str]:
+    """Plain-language notes for the parts of the prompt no rule understood.
+
+    Every span the rule patterns match is blanked out; locations ("near the lake") get a hint to use the map click
+    tool, any other leftover words are listed as not applied. Numbers and filler words are ignored.
+    """
+    text = (prompt_text or "")[:MAX_PROMPT_CHARS]
+    if not text.strip():
+        return []
+    masked = list(text)
+    for pattern in _all_patterns():
+        for m in pattern.finditer(text):
+            for i in range(m.start(), m.end()):
+                masked[i] = " "
+    residue = "".join(masked)
+    notes: list[str] = []
+    for m in LOCATION_PHRASE.finditer(residue):
+        phrase = " ".join(m.group(0).split())
+        what = phrase.split()[-1]
+        notes.append(f"Note: '{phrase}' wasn't applied. Use the map click tool to place a plot near the {what}.")
+        residue = residue[:m.start()] + " " * (m.end() - m.start()) + residue[m.end():]
+    chunk: list[str] = []
+    chunks: list[str] = []
+    for token in re.split(r"([^A-Za-z'-]+)", residue):
+        if WORD_TOKEN.fullmatch(token) and not all(part in _FILLER_WORDS for part in token.lower().split("-")):
+            chunk.append(token)
+        elif token and not WORD_TOKEN.fullmatch(token) and re.search(r"[,.;:!?]", token):
+            if chunk:
+                chunks.append(" ".join(chunk))
+            chunk = []
+        elif WORD_TOKEN.fullmatch(token or "") and chunk:
+            chunks.append(" ".join(chunk))
+            chunk = []
+    if chunk:
+        chunks.append(" ".join(chunk))
+    for c in chunks:
+        notes.append(f"Note: '{c}' wasn't recognized, so it was not applied. Set it in the sidebar instead.")
+    return notes[:MAX_UNRECOGNIZED]
+
+
 @dataclass
 class ParseResult:
     targets: dict
@@ -747,6 +859,9 @@ class ParseResult:
     recognized: list[str]  # which kinds of settings were found (even if unchanged)
     llm_used: bool = False
     llm_error: str | None = None  # short, key-free reason when the model could not be used
+    mode: str = RULE_MODE  # RULE_MODE or LLM_MODE
+    before_after: list = field(default_factory=list)  # (label, before, after) for each changed setting
+    unrecognized: list = field(default_factory=list)  # plain notes on words that were not understood
 
 
 def parse_planning_prompt_ex(
@@ -770,7 +885,12 @@ def parse_planning_prompt_ex(
         except Exception as exc:  # noqa: BLE001 - any failure falls back; never echo details (they may hold secrets)
             llm_error = f"AI parsing unavailable ({type(exc).__name__}); used the built-in parser."
     targets, changes = apply_extraction(current_targets, ext)
-    return ParseResult(targets, changes, ext.recognized(), llm_used, llm_error)
+    return ParseResult(
+        targets, changes, ext.recognized(), llm_used, llm_error,
+        mode=LLM_MODE if llm_used else RULE_MODE,
+        before_after=before_after(current_targets, targets),
+        unrecognized=unrecognized_notes(text),
+    )
 
 
 def parse_planning_prompt(

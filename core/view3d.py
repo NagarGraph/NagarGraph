@@ -15,6 +15,11 @@ lighting (see ``SEASON_LIGHTING``) and live weather overlays (flood ponding, hea
 has two forms: per-layer material and colour grading, which every renderer including ``st.pydeck_chart`` shows, and a
 deck.gl ``LightingEffect`` (ambient light plus a directional sun with shadows) attached with ``effects=True``.
 Streamlit's bundled deck.gl cannot build ``LightingEffect`` from JSON, so that form is for pydeck's own HTML renderer.
+
+v3.1 turns the model into an architectural scale model: buildings of four floors or more get a wider podium base
+(0 to 6.4 m), a stepped-back upper tower and a roof cap, parks get multi-tiered tree crowns, the sun is a directional
+light with shadows, and two visual themes
+(``THEMES``): *Architectural Maquette (Daylight)*, a light physical-model look (the default), and *Dark GIS Blueprint*.
 """
 
 from __future__ import annotations
@@ -31,7 +36,9 @@ from shapely.geometry import MultiLineString, MultiPolygon, Point, Polygon
 from shapely.ops import substring, unary_union
 
 from core.buildings import FLOOR_HEIGHT_M  # building elevation = floors * FLOOR_HEIGHT_M
-from core.climate import OVERLAY_COLORS, SEASON_TINTS, SEASONS, WeatherOverlay, sun_position, weather_overlay
+from core.climate import (
+    OVERLAY_COLORS, SEASON_TINTS, SEASONS, WeatherOverlay, sun_position, weather_overlay, winter_shadows,
+)
 from core.parcels import AMENITY_MIN_PARK_M2, PATH_WIDTH_M, cluster_tree_points, generate_park_amenities
 from core.roads import estimate_utm_crs
 
@@ -43,10 +50,12 @@ CAMERA_PRESETS: dict[str, dict[str, float]] = {
 }
 
 # RGBA colours
-RESIDENTIAL_COLOR = [214, 124, 72, 255]  # warm amber / terracotta
-COMMERCIAL_COLOR = [88, 80, 214, 255]  # royal blue / purple
-PARK_COLOR = [46, 184, 92, 235]  # vibrant emerald turf
-PARK_EDGE_COLOR = [6, 120, 85, 255]
+RESIDENTIAL_COLOR = [194, 108, 74, 255]  # terracotta
+LIMESTONE_COLOR = [228, 212, 180, 255]  # warm limestone (alternates with terracotta across residential blocks)
+COMMERCIAL_COLOR = [88, 122, 158, 255]  # slate-glass blue
+GLASS_COLOR = [112, 148, 184, 255]  # a lighter glass tone alternating with the slate
+PARK_COLOR = [16, 112, 72, 240]  # deep emerald turf
+PARK_EDGE_COLOR = [6, 78, 59, 255]
 ROAD_COLOR = [75, 82, 92, 240]  # medium charcoal
 CENTERLINE_COLORS = {"arterial": [250, 204, 21, 255], "secondary": [255, 255, 255, 245]}  # yellow / white dashes
 CENTERLINE_WIDTH_M = {"arterial": 0.45, "secondary": 0.3}
@@ -59,13 +68,14 @@ AUTO_NOBUILD_LINE_COLOR = [180, 83, 9, 255]
 TREE_TRUNK_COLOR = [110, 78, 52, 255]
 TREE_CANOPY_COLORS = ([34, 139, 74, 245], [52, 168, 83, 245], [27, 120, 66, 245])  # three greens
 GROUND_TINTS = {
-    "residential": [244, 214, 178, 110],
-    "commercial": [196, 188, 240, 110],
-    "civic": [203, 213, 225, 130],
+    "residential": [240, 226, 204, 120],
+    "commercial": [204, 214, 228, 120],
+    "civic": [226, 229, 235, 140],
+    "no_build": [239, 68, 68, 110],  # a plot converted to No-Build
 }
 # Civic buildings: (fill, edge) per facility type. Hospital crimson/white, police navy/gold, school teal.
 CIVIC_COLORS = {
-    "hospital": ([200, 16, 46, 255], [255, 255, 255, 255]),
+    "hospital": ([247, 248, 250, 255], [200, 16, 46, 255]),  # crisp white body, crimson edges and roof marks
     "police": ([20, 40, 110, 255], [212, 175, 55, 255]),
     "school": ([13, 148, 136, 255], [204, 251, 241, 255]),
     "transit": ([124, 58, 237, 255], [255, 255, 255, 255]),  # user-placed transit hub: violet / white
@@ -75,6 +85,7 @@ GYM_COLOR = [37, 99, 168, 255]  # court-blue pad
 GYM_LINE_COLOR = [255, 255, 255, 255]  # white court markings
 PATH_COLOR = [214, 190, 150, 255]  # packed-gravel walking paths
 BUILDING_COLORS = {"residential": RESIDENTIAL_COLOR, "commercial": COMMERCIAL_COLOR}
+ALT_BUILDING_COLORS = {"residential": LIMESTONE_COLOR, "commercial": GLASS_COLOR}  # every other building
 ROAD_WIDTH_M = {"arterial": 12.0, "secondary": 8.0}  # matches the right-of-way widths
 BUILDING_MATERIAL = {
     "ambient": 0.35,
@@ -84,6 +95,60 @@ BUILDING_MATERIAL = {
 }
 _FLAT = {"depthTest": False}
 _LITERAL = pdk.types.String  # pydeck would otherwise send plain strings as expressions ("@@=meters")
+
+# ---- Visual themes ------------------------------------------------------------------------------------------
+# The default palette above is the daylight "maquette". THEMES overrides it for the dark GIS blueprint; every key a
+# theme leaves out falls back to the maquette value.
+THEME_LABELS = {"maquette": "Architectural Maquette (Daylight)", "blueprint": "Dark GIS Blueprint"}
+DEFAULT_THEME = "maquette"
+_BASE_THEME = {
+    "basemap": pdk.map_styles.LIGHT_NO_LABELS,
+    "residential": RESIDENTIAL_COLOR, "residential_alt": LIMESTONE_COLOR,
+    "commercial": COMMERCIAL_COLOR, "commercial_alt": GLASS_COLOR,
+    "plinth": {"residential": [238, 229, 210, 255], "commercial": [126, 142, 164, 255]},
+    "roof_cap": [236, 236, 230, 255],
+    "park": PARK_COLOR, "ground": GROUND_TINTS, "road": ROAD_COLOR,
+    "site_fill": SITE_FILL_COLOR, "site_line": SITE_LINE_COLOR,
+    "civic": CIVIC_COLORS,
+    "canopy": ([20, 120, 72, 245], [30, 140, 82, 245], [14, 98, 62, 245]),
+}
+THEMES: dict[str, dict] = {
+    "maquette": _BASE_THEME,
+    "blueprint": {
+        **_BASE_THEME,
+        "basemap": pdk.map_styles.DARK_NO_LABELS,
+        "residential": [59, 150, 235, 255], "residential_alt": [96, 176, 247, 255],
+        "commercial": [150, 124, 240, 255], "commercial_alt": [176, 152, 250, 255],
+        "plinth": {"residential": [30, 64, 110, 255], "commercial": [58, 48, 112, 255]},
+        "roof_cap": [180, 205, 235, 255],
+        "park": [14, 138, 96, 235],
+        "ground": {"residential": [40, 92, 160, 70], "commercial": [100, 80, 190, 70], "civic": [120, 140, 170, 80],
+                   "no_build": [239, 68, 68, 100]},
+        "road": [148, 163, 184, 235],
+        "site_fill": [34, 211, 238, 18], "site_line": [34, 211, 238, 255],
+        "civic": {
+            "hospital": ([230, 52, 70, 255], [255, 255, 255, 255]),
+            "police": ([48, 84, 190, 255], [250, 204, 21, 255]),
+            "school": ([20, 184, 166, 255], [204, 251, 241, 255]),
+            "transit": ([167, 112, 250, 255], [255, 255, 255, 255]),
+            "utility": ([120, 134, 156, 255], [250, 204, 21, 255]),
+        },
+        "canopy": ([52, 200, 120, 245], [74, 222, 128, 245], [34, 170, 100, 245]),
+    },
+}
+
+
+def normalize_theme(theme: str | None) -> str:
+    """``"maquette"`` / ``"blueprint"`` from a code or a display label (``None`` and ``""`` give the default)."""
+    if theme is None or theme == "":
+        return DEFAULT_THEME
+    if theme in THEMES:
+        return theme
+    for code, label in THEME_LABELS.items():
+        if theme == label:
+            return code
+    raise ValueError(f"Unknown 3D theme {theme!r}; choose one of {list(THEME_LABELS.values())}")
+
 
 # ---- Season lighting ----------------------------------------------------------------------------------
 # sun/ambient: colour (RGB) and intensity of the directional sun and the ambient fill used by the LightingEffect;
@@ -130,6 +195,13 @@ MECHANICAL_SCALE = 0.34  # side of the plant box relative to the footprint
 MECHANICAL_COLOR = [71, 85, 105, 255]
 PODIUM_COLOR = [148, 163, 184, 255]  # flood podium concrete
 PODIUM_OUTSET_M = 0.8
+MASSING_MIN_FLOORS = 4  # podium base + stepped-back tower + roof cap from this many floors
+MASSING_BASE_M = 6.4  # podium base height: two storeys
+MASSING_BASE_OUTSET_M = 0.7  # the base is this much wider than the original footprint
+TOWER_SETBACK_M = 1.2  # the upper tower is this much narrower than the original footprint
+MASSING_MIN_TOWER_SHARE = 0.4  # a tower smaller than this share of the footprint is not stepped back as far
+ROOF_CAP_THICKNESS_M = 0.5
+ROOF_CAP_OUTSET_M = 0.3  # the cap overhangs the tower by this much
 BIOSWALE_COLOR = [13, 148, 136, 240]
 BIOSWALE_ELEVATION_M = 0.7  # just above the park turf
 STREET_TREE_SPACING_M = 14.0
@@ -146,7 +218,7 @@ CIVIC_TYPE_ALIASES = {"transit_hub": "transit", "utility_stp": "utility"}
 # Roof features per civic type: (dx_frac, dy_frac, radius_m or None = from the footprint, height_m, colour).
 # dx/dy are fractions of the footprint's half-extent; a radius of None uses 30% of the short side.
 CIVIC_ROOF_FEATURES: dict[str, list[tuple[float, float, float | None, float, list[int]]]] = {
-    "hospital": [(0.0, 0.0, None, 0.35, [255, 255, 255, 255]), (0.0, 0.0, 2.2, 0.5, [200, 16, 46, 255])],  # helipad
+    "hospital": [(0.0, 0.0, None, 0.45, [200, 16, 46, 255]), (0.0, 0.0, 2.2, 0.7, [255, 255, 255, 255])],  # helipad
     "police": [(0.0, 0.0, 0.45, 8.0, [212, 175, 55, 255]), (0.0, 0.0, 1.3, 1.2, [250, 204, 21, 255])],  # mast, beacon
     "school": [(0.0, 0.0, 2.2, 4.5, [204, 251, 241, 255])],  # bell / clock turret
     "transit": [(0.0, 0.0, None, 2.8, [196, 181, 253, 255])],  # glazed canopy dome
@@ -157,16 +229,21 @@ MAX_ROOF_DETAILS = 4000
 
 # Heights above the ground plane, in metres
 PARK_ELEVATION_M = 0.5  # turf slab
+SHADOW_ELEVATION_M = 0.62  # painted cast shadows lie just above park turf (0.5 m), paths and bioswales
+SHADOW_COLORS = {"maquette": [38, 50, 74, 82], "blueprint": [0, 0, 0, 120]}  # translucent: the ground shows through
 GYM_ELEVATION_M = 0.8  # open-air gym & court pad
 PATH_ELEVATION_M = 0.55  # walking paths, just above the turf
 NOBUILD_ELEVATION_M = 0.2  # water surface
 NOBUILD_BORDER_ELEVATION_M = 0.25
 ROAD_ELEVATION_M = 0.15  # road surface
 CENTERLINE_ELEVATION_M = 0.25  # dashes sit just above the road surface
-TREE_CANOPY_TOP_M = 4.5  # top of every canopy
+TREE_CANOPY_TOP_M = 3.0  # top of the lowest (widest) crown tier
 TREE_CANOPY_BASE_M = 1.5
+# Park trees have three stacked crown tiers, like a conifer: (base_m, top_m, radius_m)
+TREE_TIERS = ((TREE_CANOPY_BASE_M, TREE_CANOPY_TOP_M, 2.4), (TREE_CANOPY_TOP_M, 4.5, 1.7), (4.5, 5.8, 1.0))
 TREE_TRUNK_TOP_M = 2.0
 TREE_CANOPY_RADIUS_M = 2.4
+TREE_TIER_IDS = ("tree-canopies", "tree-crowns-mid", "tree-crowns-top")
 TREE_TRUNK_RADIUS_M = 0.35
 
 # Illustrative tree scatter (deterministic, capped so large parks stay light)
@@ -444,13 +521,16 @@ def lighting_for(season: str, latitude: float = 21.0) -> dict:
     return cfg
 
 
-def lighting_effect(season: str, latitude: float = 21.0) -> dict:
-    """The deck.gl ``LightingEffect`` for ``season`` as a JSON spec (ambient fill plus a directional sun).
+def lighting_effect(season: str, latitude: float = 21.0, longitude: float = 79.0) -> dict:
+    """The deck.gl ``LightingEffect`` for ``season`` as a JSON spec: an ambient fill plus a directional sun with shadows.
 
-    Winter: a low golden sun (about 20 degrees) casting long shadows. Summer: a high, bright, near-white sun.
-    Monsoon: a dim, cool, diffused light with no shadows. The sun's direction comes from the solar angle for
-    ``latitude``; shadows are switched on with the ``shadow`` / ``_shadow`` light flags (the name differs between
-    deck.gl 8 and 9, so both are set).
+    The sun is a ``DirectionalLight`` whose direction is computed from the solar angle (``lighting_for``) and
+    ``_shadow`` makes it cast shadows, so buildings throw crisp shadows across streets and parks. deck.gl's
+    ``_SunLight`` (position from a date and the viewport) was tried first, but the bundled shadow pass builds its
+    shadow matrix from the light's static direction before ``_SunLight`` has projected it, so the shadows do not match
+    the lighting; an explicit direction does. Winter is a low golden sun (about 22 degrees), summer a high bright
+    near-white sun, monsoon a dim cool diffused light with no shadows. ``longitude`` is kept for callers that pass the
+    site's position; the direction depends on latitude and season only.
     """
     cfg = lighting_for(season, latitude)
     shadows = bool(cfg["shadows"])
@@ -459,7 +539,7 @@ def lighting_effect(season: str, latitude: float = 21.0) -> dict:
         "ambientLight": {"@@type": "AmbientLight", "color": cfg["ambient_color"], "intensity": cfg["ambient_intensity"]},
         "sunLight": {
             "@@type": "DirectionalLight", "color": cfg["sun_color"], "intensity": cfg["sun_intensity"],
-            "direction": cfg["direction"], "shadow": shadows, "_shadow": shadows,
+            "direction": cfg["direction"], "_shadow": shadows,
         },
     }
 
@@ -486,6 +566,86 @@ def _base_height(row) -> float:
     return float(row["podium_m"]) if "podium_m" in row.index and row["podium_m"] == row["podium_m"] else 0.0
 
 
+def tower_geometry(footprint):
+    """``(base, tower)`` for a building footprint in metres: a base slightly wider than the footprint and an upper
+    tower stepped back inside it. Very small footprints are stepped back less so the tower never vanishes."""
+    base = footprint.buffer(MASSING_BASE_OUTSET_M, join_style="mitre")
+    tower = footprint.buffer(-TOWER_SETBACK_M, join_style="mitre")
+    if tower.is_empty or tower.area < MASSING_MIN_TOWER_SHARE * footprint.area:
+        tower = footprint.buffer(-0.4, join_style="mitre")
+    return base, (footprint if tower.is_empty else tower)
+
+
+def _has_massing(row) -> bool:
+    return int(row["floors"]) >= MASSING_MIN_FLOORS and row["land_use"] != "civic"
+
+
+def _roof_footprint(geom, row):
+    """The footprint a roof sits on: the stepped-back tower for massed buildings, the plain footprint otherwise."""
+    return tower_geometry(geom)[1] if _has_massing(row) else geom
+
+
+def with_tower_footprints(buildings: gpd.GeoDataFrame | None, utm) -> gpd.GeoDataFrame | None:
+    """Copy of ``buildings`` (EPSG:4326) whose geometry is the stepped-back tower for every massed building."""
+    if buildings is None or len(buildings) == 0:
+        return buildings
+    mask = [_has_massing(r) for _, r in buildings.iterrows()]
+    if not any(mask):
+        return buildings
+    metric = buildings.to_crs(utm)
+    towers = [tower_geometry(g)[1] if m else g for g, m in zip(metric.geometry, mask)]
+    geoms = gpd.GeoSeries(towers, index=buildings.index, crs=utm).to_crs(4326)
+    return buildings.set_geometry(geoms)
+
+
+def _fill_for(row, palette: dict, grade) -> list[int]:
+    """Building colour: land-use colour from the theme, alternating with a second tone block by block."""
+    use = row["land_use"]
+    if use not in ("residential", "commercial"):
+        use = "residential"
+    alt = int(row["building_id"]) % 2 == 1 if "building_id" in row.index else False
+    return grade_color(palette[f"{use}_alt"] if alt else palette[use], grade)
+
+
+def massing_records(buildings: gpd.GeoDataFrame | None, utm, palette: dict, grade) -> tuple[list[dict], list[dict]]:
+    """Podium bases and roof caps for buildings of ``MASSING_MIN_FLOORS`` floors or more.
+
+    ``bases`` are ``MASSING_BASE_M`` (6.4 m, two storeys) high blocks slightly wider than the footprint; ``caps`` are
+    thin slabs on the roof of the stepped-back tower. Both start at the building's own base height (flood podium).
+    """
+    if buildings is None or len(buildings) == 0:
+        return [], []
+    sel = [i for i, (_, r) in enumerate(buildings.iterrows()) if _has_massing(r)]
+    if not sel:
+        return [], []
+    sub = buildings.iloc[sel]
+    if "building_id" in sub.columns:
+        sub = sub.sort_values("building_id")
+    sub = sub.iloc[:MAX_ROOF_DETAILS]
+    metric = sub.to_crs(utm)
+    pieces = []
+    for (_, row), geom in zip(sub.iterrows(), metric.geometry):
+        base, tower = tower_geometry(geom)
+        pieces.append((base, tower.buffer(ROOF_CAP_OUTSET_M, join_style="mitre"), row))
+    bases_wgs = gpd.GeoSeries([p[0] for p in pieces], crs=utm).to_crs(4326)
+    caps_wgs = gpd.GeoSeries([p[1] for p in pieces], crs=utm).to_crs(4326)
+    bases, caps = [], []
+    for base, cap, (_, _, row) in zip(bases_wgs, caps_wgs, pieces):
+        z0 = _base_height(row)
+        roof = building_elevation(row["floors"]) + z0
+        plinth = grade_color(palette["plinth"][row["land_use"]], grade)
+        for part in base.geoms if isinstance(base, MultiPolygon) else [base]:
+            if isinstance(part, Polygon) and not part.is_empty:
+                bases.append({"polygon": _rings_z(part, z0) if z0 else _rings(part), "elevation": MASSING_BASE_M,
+                              "fill_color": plinth,
+                              "tooltip": f"{str(row['land_use']).capitalize()} podium base, 2 storeys ({MASSING_BASE_M:.1f} m)"})
+        for part in cap.geoms if isinstance(cap, MultiPolygon) else [cap]:
+            if isinstance(part, Polygon) and not part.is_empty:
+                caps.append({"polygon": _rings_z(part, roof), "elevation": ROOF_CAP_THICKNESS_M,
+                             "fill_color": palette["roof_cap"], "tooltip": f"Roof cap, roof at {roof:.1f} m"})
+    return bases, caps
+
+
 def roof_detail_records(buildings: gpd.GeoDataFrame | None, utm) -> tuple[list[dict], list[dict]]:
     """Parapet rings and mechanical boxes for buildings of ``ROOF_DETAIL_MIN_FLOORS`` floors or more.
 
@@ -502,6 +662,9 @@ def roof_detail_records(buildings: gpd.GeoDataFrame | None, utm) -> tuple[list[d
     parapets, boxes = [], []
     for (_, row), geom in zip(tall.iterrows(), metric.geometry):
         roof = building_elevation(row["floors"]) + _base_height(row)
+        if _has_massing(row):
+            roof += ROOF_CAP_THICKNESS_M  # parapet and plant stand on the roof cap
+        geom = _roof_footprint(geom, row)
         inner = geom.buffer(-PARAPET_THICKNESS_M, join_style="mitre")
         ring = geom.difference(inner) if not inner.is_empty else geom
         box_geom = affine_scale(geom, MECHANICAL_SCALE, MECHANICAL_SCALE, origin="centroid")
@@ -542,11 +705,15 @@ def podium_records(buildings: gpd.GeoDataFrame | None, utm) -> list[dict]:
 
 
 def civic_roof_records(civic: gpd.GeoDataFrame | None, utm) -> list[dict]:
-    """Roof features per civic type: helipad, police mast and beacon, school turret, transit dome, STP stacks."""
+    """Roof features per civic type (helipad, police mast and beacon, school turret, transit dome, STP stacks).
+
+    Each feature is a small extruded disc as a polygon record (``ColumnLayer`` has no per-item radius), standing on the
+    building's roof (the ring's base z) with ``elevation`` as its height and ``fill_color`` as its colour.
+    """
     if civic is None or len(civic) == 0:
         return []
     metric = civic.to_crs(utm)
-    placed = []
+    discs = []
     for (_, row), geom in zip(civic.iterrows(), metric.geometry):
         key = _civic_key(row["facility_type"])
         if key is None or key not in CIVIC_ROOF_FEATURES:
@@ -557,16 +724,16 @@ def civic_roof_records(civic: gpd.GeoDataFrame | None, utm) -> list[dict]:
         roof = building_elevation(row["floors"]) + _base_height(row)
         for dx, dy, radius, height, color in CIVIC_ROOF_FEATURES[key]:
             r = radius if radius is not None else 0.3 * short
-            placed.append((cx + dx * (maxx - minx) / 2, cy + dy * (maxy - miny) / 2, roof, r, height, color, key))
-    if not placed:
+            discs.append((Point(cx + dx * (maxx - minx) / 2, cy + dy * (maxy - miny) / 2).buffer(r, quad_segs=6),
+                          roof, height, color, key))
+    if not discs:
         return []
-    xs = np.array([p[0] for p in placed])
-    ys = np.array([p[1] for p in placed])
-    lon, lat = Transformer.from_crs(utm, 4326, always_xy=True).transform(xs, ys)
+    wgs = gpd.GeoSeries([d[0] for d in discs], crs=utm).to_crs(4326)
     return [
-        {"position": [round(float(lo), 6), round(float(la), 6), round(float(z), 3)], "height": h, "radius": r,
-         "color": color, "tooltip": f"{key.replace('_', ' ').capitalize()} roof feature"}
-        for lo, la, (_, _, z, r, h, color, key) in zip(lon, lat, placed)
+        {"polygon": _rings_z(part, roof), "elevation": height, "fill_color": color,
+         "tooltip": f"{key.replace('_', ' ').capitalize()} roof feature"}
+        for part, (_, roof, height, color, key) in zip(wgs, discs)
+        if isinstance(part, Polygon) and not part.is_empty
     ]
 
 
@@ -680,7 +847,7 @@ def weather_layers(weather: WeatherOverlay | None) -> list[pdk.Layer]:
             layers.append(_polygon_layer(
                 "winter-shadows",
                 _polygon_records(shadows, lambda r: {
-                    "elevation": 0.32,
+                    "elevation": SHADOW_ELEVATION_M,
                     "tooltip": f"Shadow of a {float(r['height_m']):.0f} m building, {float(r['shadow_len_m']):.0f} m long",
                 }),
                 filled=True, stroked=False, extruded=True, wireframe=False, pickable=True,
@@ -689,7 +856,7 @@ def weather_layers(weather: WeatherOverlay | None) -> list[pdk.Layer]:
         if _nonempty(canyons):
             layers.append(pdk.Layer(
                 "PathLayer",
-                data=[{"path": [[round(x, 6), round(y, 6), 0.45] for x, y, *_ in line.coords],
+                data=[{"path": [[round(x, 6), round(y, 6), SHADOW_ELEVATION_M + 0.1] for x, y, *_ in line.coords],
                        "tooltip": f"Shaded street canyon, {float(r.shade_pct):.0f}% of the street in shadow"}
                       for r, line in zip(canyons.itertuples(), canyons.geometry)],
                 id="shaded-canyons", get_path="path", get_width=4.0, width_units=_LITERAL("meters"),
@@ -707,6 +874,29 @@ def weather_layers(weather: WeatherOverlay | None) -> list[pdk.Layer]:
                 width_min_pixels=1, get_color=colors["sun_vector"], pickable=True,
             ))
     return layers
+
+
+def cast_shadow_layer(buildings, site, season: str, theme: str = DEFAULT_THEME) -> pdk.Layer | None:
+    """Painted sun shadows of every building for ``season`` (``None`` in the diffused monsoon light).
+
+    The shadow of a building is the hull of its footprint and the footprint moved away from the sun by
+    ``height / tan(sun altitude)`` (``core.climate.winter_shadows`` with that season's sun), drawn as a flat translucent
+    slab above the park turf. Unlike deck.gl's own shadow pass this works in every renderer, ``st.pydeck_chart`` included.
+    """
+    if season == "monsoon" or buildings is None or len(buildings) == 0:
+        return None
+    latitude = float(unary_union(list(site.geometry)).centroid.y)
+    shadows = winter_shadows(site, None, buildings, sun=sun_position(season, latitude)).shadows
+    if not _nonempty(shadows):
+        return None
+    colour = SHADOW_COLORS[normalize_theme(theme)]
+    return _polygon_layer(
+        "building-shadows",
+        _polygon_records(shadows, lambda r: {"elevation": SHADOW_ELEVATION_M,
+                                              "tooltip": f"Shadow of a {float(r['height_m']):.0f} m building"}),
+        filled=True, stroked=False, extruded=True, wireframe=False, pickable=False,
+        get_elevation="elevation", get_fill_color=colour, material=False,
+    )
 
 
 def _polygon_layer(layer_id, data, **kwargs) -> pdk.Layer:
@@ -730,6 +920,7 @@ def create_3d_deck(
     weather: WeatherOverlay | None = None,
     effects: bool = False,
     show_weather: bool = True,
+    theme: str = DEFAULT_THEME,
 ) -> pdk.Deck:
     """Build the interactive 3D deck (EPSG:4326 inputs; missing layers are skipped).
 
@@ -745,11 +936,17 @@ def create_3d_deck(
     canyons and sun rays (winter). Pass a precomputed ``weather`` (``core.climate.weather_overlay``) to reuse it for a
     2D map, or ``show_weather=False`` to leave it out.
 
+    ``theme`` is ``"maquette"`` (the default: light basemap, limestone / terracotta homes, slate-glass offices, white and
+    crimson hospitals, emerald parks) or ``"blueprint"`` (dark basemap, cool blue line-work); labels also work.
+    Buildings of four floors or more are drawn as architectural massing: a podium base up to 6.4 m, a stepped-back
+    upper tower and a roof cap.
+
     ``effects=True`` attaches the deck.gl ``LightingEffect`` (ambient light plus a directional sun with shadows, see
     ``lighting_effect``). Leave it off for ``st.pydeck_chart``, whose bundled deck.gl cannot build that effect; use it
     with ``deck.to_html()`` or any other full pydeck renderer.
     """
     _check_season(season)
+    palette = THEMES[normalize_theme(theme)]
     view_state = view_state_for(site_gdf, roads_gdf, camera_preset, align_street_view)
     site = _wgs84(site_gdf)
     nobuild = _wgs84(nobuild_gdf)
@@ -760,7 +957,8 @@ def create_3d_deck(
 
     layers: list[pdk.Layer] = []
     utm = estimate_utm_crs(site)
-    latitude = float(unary_union(list(site.geometry)).centroid.y)
+    centre = unary_union(list(site.geometry)).centroid
+    latitude, longitude = float(centre.y), float(centre.x)
     lighting = lighting_for(season, latitude)
     grade = lighting["grade"]
     if weather is None and show_weather and season in SEASONS and parcels is not None:
@@ -783,33 +981,45 @@ def create_3d_deck(
             )
         )
 
-    layers.append(
-        _polygon_layer(
-            "site-boundary",
-            _polygon_records(site, lambda r: {"tooltip": "Site boundary"}),
-            filled=True, stroked=True, extruded=False,
-            get_fill_color=SITE_FILL_COLOR, get_line_color=SITE_LINE_COLOR,
-            line_width_min_pixels=3, parameters=_FLAT,
+    if effects:
+        # deck.gl's shadow pass darkens the whole scene when large flat sheets lie under it, so with the lighting
+        # effect the site is an outline only and the ground tint is left out (parks, roads and water carry the colour).
+        layers.append(
+            pdk.Layer(
+                "PathLayer", data=_outline_records(site, 0.1, "Site boundary"), id="site-boundary", get_path="path",
+                get_width=3, width_units=_LITERAL("pixels"), width_min_pixels=3, get_color=palette["site_line"],
+                cap_rounded=True, joint_rounded=True, pickable=False, shadow_enabled=False,
+            )
         )
-    )
+    else:
+        layers.append(
+            _polygon_layer(
+                "site-boundary",
+                _polygon_records(site, lambda r: {"tooltip": "Site boundary"}),
+                filled=True, stroked=True, extruded=False,
+                get_fill_color=palette["site_fill"], get_line_color=palette["site_line"],
+                line_width_min_pixels=3, parameters=_FLAT,
+            )
+        )
 
     if parcels is not None:
         parks_gdf = parcels[parcels["land_use"] == "park"]
-        ground = parcels[parcels["land_use"].isin(GROUND_TINTS)]
-        layers.append(
-            _polygon_layer(
-                "parcels-ground",
-                _polygon_records(
-                    ground,
-                    lambda r: {
-                        "tooltip": f"{str(r['land_use']).capitalize()} parcel, {float(r['area_m2']):,.0f} m²",
-                        "fill_color": GROUND_TINTS[r["land_use"]],
-                    },
-                ),
-                filled=True, stroked=False, extruded=False, pickable=True,
-                get_fill_color="fill_color", parameters=_FLAT,
+        ground = parcels[parcels["land_use"].isin(palette["ground"])]
+        if not effects:
+            layers.append(
+                _polygon_layer(
+                    "parcels-ground",
+                    _polygon_records(
+                        ground,
+                        lambda r: {
+                            "tooltip": f"{str(r['land_use']).capitalize()} parcel, {float(r['area_m2']):,.0f} m²",
+                            "fill_color": palette["ground"][r["land_use"]],
+                        },
+                    ),
+                    filled=True, stroked=False, extruded=False, pickable=True,
+                    get_fill_color="fill_color", parameters=_FLAT,
+                )
             )
-        )
         layers.append(
             _polygon_layer(
                 "parks",
@@ -821,7 +1031,7 @@ def create_3d_deck(
                     },
                 ),
                 filled=True, stroked=False, extruded=True, wireframe=False, pickable=True,
-                get_elevation="elevation", get_fill_color=PARK_COLOR, material=False,
+                get_elevation="elevation", get_fill_color=palette["park"], material=False,
             )
         )
 
@@ -933,7 +1143,7 @@ def create_3d_deck(
             pdk.Layer(
                 "PathLayer", data=_path_records(roads), id="roads", get_path="path",
                 get_width="width", width_units=_LITERAL("meters"), width_min_pixels=2,
-                get_color=ROAD_COLOR, cap_rounded=True, joint_rounded=True,
+                get_color=palette["road"], cap_rounded=True, joint_rounded=True,
                 pickable=True,
             )
         )
@@ -947,6 +1157,11 @@ def create_3d_deck(
             )
 
     layers.extend(weather_layers(weather))
+    # Painted shadows in the default renderer (the lighting effect, when on, casts real ones; winter has its own).
+    if not effects and not (weather is not None and weather.season == "winter"):
+        shadow_layer = cast_shadow_layer(buildings, site, season, theme)
+        if shadow_layer is not None:
+            layers.append(shadow_layer)
 
     trees = []
     if parks_gdf is not None:
@@ -963,16 +1178,19 @@ def create_3d_deck(
                 radius=TREE_TRUNK_RADIUS_M, disk_resolution=6, extruded=True, pickable=False, material=False,
             )
         )
-        layers.append(
-            pdk.Layer(
-                "ColumnLayer",
-                data=[{"position": [lo, la, TREE_CANOPY_BASE_M], "height": TREE_CANOPY_TOP_M - TREE_CANOPY_BASE_M,
-                       "top_m": TREE_CANOPY_TOP_M, "color": TREE_CANOPY_COLORS[c]} for lo, la, c in trees],
-                id="tree-canopies", get_position="position", get_elevation="height", get_fill_color="color",
-                radius=TREE_CANOPY_RADIUS_M, disk_resolution=6, extruded=True, pickable=False,
-                material={"ambient": 0.6, "diffuse": 0.6, "shininess": 8, "specularColor": [20, 40, 20]},
+        for tier, (base_m, top_m, radius) in enumerate(TREE_TIERS):  # stacked crowns: wide, middle, narrow
+            lift = 14 * tier  # upper tiers a little lighter, like new growth
+            layers.append(
+                pdk.Layer(
+                    "ColumnLayer",
+                    data=[{"position": [lo, la, base_m], "height": top_m - base_m, "top_m": top_m,
+                           "color": [min(255, v + lift) for v in palette["canopy"][c][:3]] + [palette["canopy"][c][3]]}
+                          for lo, la, c in trees],
+                    id=TREE_TIER_IDS[tier], get_position="position", get_elevation="height", get_fill_color="color",
+                    radius=radius, disk_resolution=7, extruded=True, pickable=False,
+                    material={"ambient": 0.6, "diffuse": 0.6, "shininess": 8, "specularColor": [20, 40, 20]},
+                )
             )
-        )
 
     street_trees = street_tree_positions(roads, site, nobuild, utm)
     if street_trees:
@@ -1007,6 +1225,21 @@ def create_3d_deck(
                 get_elevation="elevation", get_fill_color=PODIUM_COLOR, material=lighting["material"],
             )
         )
+    bases, caps = massing_records(buildings, utm, palette, grade)
+    if bases:
+        layers.append(
+            _polygon_layer(
+                "building-bases", bases, filled=True, stroked=False, extruded=True, wireframe=False, pickable=True,
+                get_elevation="elevation", get_fill_color="fill_color", material=lighting["material"],
+            )
+        )
+    if caps:
+        layers.append(
+            _polygon_layer(
+                "roof-caps", caps, filled=True, stroked=False, extruded=True, wireframe=False, pickable=True,
+                get_elevation="elevation", get_fill_color="fill_color", material=lighting["material"],
+            )
+        )
     parapets, mechanicals = roof_detail_records(buildings, utm)
     if parapets:
         layers.append(
@@ -1029,10 +1262,9 @@ def create_3d_deck(
         civic_features = civic_roof_records(civic, utm)
         if civic_features:
             layers.append(
-                pdk.Layer(
-                    "ColumnLayer", data=civic_features, id="civic-roof-details", get_position="position",
-                    get_elevation="height", get_fill_color="color", get_radius="radius", disk_resolution=16,
-                    extruded=True, pickable=True, material=lighting["material"],
+                _polygon_layer(
+                    "civic-roof-details", civic_features, filled=True, stroked=False, extruded=True, wireframe=False,
+                    pickable=True, get_elevation="elevation", get_fill_color="fill_color", material=lighting["material"],
                 )
             )
         if len(civic):
@@ -1045,8 +1277,8 @@ def create_3d_deck(
                             "facility_type": r["facility_type"],
                             "floors": int(r["floors"]),
                             "elevation": building_elevation(r["floors"]),
-                            "fill_color": grade_color(CIVIC_COLORS[_civic_key(r["facility_type"])][0], grade),
-                            "line_color": CIVIC_COLORS[_civic_key(r["facility_type"])][1],
+                            "fill_color": grade_color(palette["civic"][_civic_key(r["facility_type"])][0], grade),
+                            "line_color": palette["civic"][_civic_key(r["facility_type"])][1],
                             "tooltip": f"{r['facility_name']}, {int(r['floors'])} floors "
                                        f"({building_elevation(r['floors']):.1f} m)",
                         },
@@ -1058,6 +1290,7 @@ def create_3d_deck(
             )
 
     if buildings is not None:
+        buildings = with_tower_footprints(buildings, utm)  # the stepped-back tower stands on the podium base
         layers.append(
             _polygon_layer(
                 "buildings",
@@ -1067,13 +1300,14 @@ def create_3d_deck(
                         "land_use": r["land_use"],
                         "floors": int(r["floors"]),
                         "elevation": building_elevation(r["floors"]),
-                        "fill_color": grade_color(BUILDING_COLORS.get(r["land_use"], RESIDENTIAL_COLOR), grade),
+                        "fill_color": _fill_for(r, palette, grade),
                         "base_z": _base_height(r),
                         "tooltip": (
                             f"{str(r['land_use']).capitalize()} building, {int(r['floors'])} floors "
                             f"({building_elevation(r['floors']):.1f} m)"
                             + (f", on a {_base_height(r):.1f} m flood podium" if _base_height(r) > 0 else "")
                             + (", mixed-use tower" if int(r["floors"]) >= 8 and r["land_use"] != "civic" else "")
+                            + (", stepped-back tower on a 2-storey podium base" if _has_massing(r) else "")
                         ),
                     },
                 ),
@@ -1086,10 +1320,10 @@ def create_3d_deck(
     return pdk.Deck(
         layers=layers,
         initial_view_state=view_state,
-        map_style=BASEMAP_STYLE,
+        map_style=palette["basemap"],
         map_provider="carto",
         tooltip={"text": "{tooltip}"},
-        effects=[lighting_effect(season, latitude)] if effects else None,
+        effects=[lighting_effect(season, latitude, longitude)] if effects else None,
     )
 
 

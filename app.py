@@ -49,8 +49,18 @@ from core.manual_edits import (
     with_obstacles,
 )
 from core.metrics import evaluate_scenario, floor_area_ratio
+from core.parcel_edits import CONVERT_OPTIONS, normalize_conversions, set_conversion
+from core.plot_inspector import (
+    STATUS_COLORS,
+    density_indicator,
+    find_parcel,
+    nearest_pin,
+    open_ground_indicator,
+    plot_card,
+    rain_absorption_indicator,
+)
 from core.osm_context import fetch_osm_no_build, merge_osm_into_analysis
-from core.prompt_parser import config_for_key, parse_planning_prompt_ex
+from core.prompt_parser import LLM_MODE, config_for_key, parse_planning_prompt_ex
 from core.parcels import (
     FACILITY_LABELS,
     FACILITY_TYPES,
@@ -73,6 +83,10 @@ from core.scenarios import (
 )
 from core.validation import ValidationError, load_and_analyze
 from core.view3d import (
+    DEFAULT_THEME,
+    THEME_LABELS,
+    THEMES,
+    normalize_theme,
     AUTO_NOBUILD_FILL_COLOR,
     CIVIC_COLORS,
     COMMERCIAL_COLOR,
@@ -97,6 +111,7 @@ USE_STYLE = {
     "commercial": ("#9b59b6", "Commercial"),
     "park": ("#52b788", "Park / open space"),
     "civic": ("#cbd5e1", "Civic facility parcel"),
+    "no_build": ("#ef4444", "No-Build plot (converted)"),
 }
 CIVIC_STYLE = {  # facility_type -> (fill, edge) for 2D buildings
     "hospital": ("#c8102e", "#ffffff"),
@@ -384,6 +399,23 @@ iframe { border-radius: 14px; border: 1px solid #1e293b; }
 .ng-weather-banner.ng-w-summer { background: linear-gradient(90deg, #3b2a0f, #1f2a44); }
 .ng-weather-banner.ng-w-winter { background: linear-gradient(90deg, #2a2438, #1a2540); }
 @media (prefers-reduced-motion: reduce) { .ng-weather-banner { animation: none !important; } }
+.ng-pillbox { margin: .2rem 0 .8rem 0; padding: .65rem .8rem; border: 1px solid #e2e8f0; border-radius: 12px; background: #f8fafc; }
+.ng-pillbox .ng-pill-title { font-size: .78rem; font-weight: 600; color: #475569; letter-spacing: .02em; margin-bottom: .35rem; }
+.ng-pill { display: inline-block; margin: 0 .35rem .35rem 0; padding: .22rem .65rem; border-radius: 999px; font-size: .82rem; line-height: 1.3; }
+.ng-pill.ng-mode-rule { background: #e0e7ff; color: #3730a3; font-weight: 600; }
+.ng-pill.ng-mode-llm { background: #f3e8ff; color: #6b21a8; font-weight: 600; }
+.ng-pill.ng-change { background: #dcfce7; color: #166534; }
+.ng-pill.ng-note { background: #fef3c7; color: #92400e; border-radius: 10px; }
+.ng-pill.ng-same { background: #e2e8f0; color: #334155; }
+.ng-card { border: 1px solid #e2e8f0; border-radius: 14px; padding: .8rem .95rem; background: #ffffff; height: 100%; }
+.ng-card .ng-card-label { font-size: .78rem; color: #64748b; font-weight: 600; }
+.ng-card .ng-card-value { font-size: 1.35rem; font-weight: 700; color: #0f172a; margin: .1rem 0; }
+.ng-card .ng-card-meaning { font-size: .85rem; color: #334155; margin-top: .25rem; }
+.ng-badge { display: inline-block; padding: .12rem .55rem; border-radius: 999px; font-size: .72rem; font-weight: 700; vertical-align: middle; }
+.ng-bar { display: flex; height: 10px; border-radius: 6px; overflow: hidden; background: #e2e8f0; margin: .4rem 0 .15rem 0; }
+.ng-bar span { display: block; height: 100%; }
+.ng-plot { border: 2px solid #1f4ed8; border-radius: 14px; padding: .8rem 1rem; background: #f8fbff; margin-top: .6rem; }
+.ng-plot h4 { margin: 0 0 .5rem 0; font-size: 1rem; color: #0f172a; }
 </style>
 """
 st.markdown(STUDIO_CSS, unsafe_allow_html=True)
@@ -463,12 +495,16 @@ def apply_prompt(text=None):
         ss[widget] = result.targets[name]
     ss["w_season"] = SEASON_LABELS[result.targets["season"]]  # (follow-ups start from the current widget values)
     ss["prompt_feedback"] = {"changes": result.changes, "recognized": result.recognized, "llm_used": result.llm_used,
-                             "llm_error": result.llm_error, "toast": True}
+                             "llm_error": result.llm_error, "toast": True, "mode": result.mode,
+                             "before_after": result.before_after, "unrecognized": result.unrecognized}
 
 
 # manual architect pins and drawn boundaries live in session state
 ss = st.session_state
 ss.setdefault("manual_pins", [])
+ss.setdefault("parcel_conversions", [])
+ss.setdefault("selected_plot", None)
+ss.setdefault("convert_epoch", 0)
 ss.setdefault("map_epoch", 0)
 
 
@@ -528,6 +564,21 @@ def handle_drawings(result, allow_pins: bool = True) -> None:
         st.rerun()  # shows the "Use Drawn Boundary" button; the drawn shape stays on the map
 
 
+def handle_map_click(result) -> None:
+    """Remember which plot or pin the user clicked on the 2D map (shown as the Selected Plot Card)."""
+    click = (result or {}).get("last_object_clicked")
+    if not isinstance(click, dict) or click.get("lat") is None or click.get("lng") is None:
+        return
+    lat, lon = float(click["lat"]), float(click["lng"])
+    key = (round(lat, 7), round(lon, 7))
+    if ss.get("last_click_key") == key:
+        return  # the same click is reported again on later reruns
+    ss["last_click_key"] = key
+    idx = nearest_pin(ss.get("manual_pins") or [], lon, lat)
+    ss["selected_plot"] = {"kind": "pin", "index": idx, "lon": lon, "lat": lat} if idx is not None \
+        else {"kind": "parcel", "lon": lon, "lat": lat}
+
+
 def render_pending_boundary_bar() -> None:
     if ss.get("pending_boundary"):
         c1, c2, c3 = st.columns([2, 2, 5], vertical_alignment="center")
@@ -554,25 +605,41 @@ def prompt_bar() -> None:
 
 prompt_bar()
 
+def _esc(text) -> str:
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def render_interpretation(fb: dict) -> None:
+    """The "AI Interpretation" pill box under the prompt bar: mode, exact before -> after changes, ignored words."""
+    llm = fb.get("mode") == LLM_MODE
+    pills = [f'<span class="ng-pill {"ng-mode-llm" if llm else "ng-mode-rule"}">Mode: {_esc(fb.get("mode"))}</span>']
+    for label, before, after in fb.get("before_after") or []:
+        pills.append(f'<span class="ng-pill ng-change">{_esc(label)}: {_esc(before)} &rarr; {_esc(after)}</span>')
+    if not fb.get("before_after"):
+        pills.append('<span class="ng-pill ng-same">No setting changed'
+                     + (" (those values were already in place)" if fb.get("recognized") else "") + "</span>")
+    for note in fb.get("unrecognized") or []:
+        pills.append(f'<span class="ng-pill ng-note">{_esc(note)}</span>')
+    st.markdown(
+        '<div class="ng-pillbox"><div class="ng-pill-title">AI INTERPRETATION: what your prompt changed</div>'
+        + "".join(pills) + "</div>",
+        unsafe_allow_html=True,
+    )
+    if llm:
+        st.caption("The AI model filled in details the built-in rules did not catch; rule-based values always win. "
+                   "Words listed as not recognized may still have been used by the model.")
+    if fb.get("llm_error"):
+        st.caption(fb["llm_error"])
+    if not fb.get("before_after") and not fb.get("recognized"):
+        st.caption("Try a population (\"50k people\"), land-use shares (\"30% parks\"), a grid (\"rotated 45 degrees\", "
+                   "\"spacing 150m\"), building height (\"high-rise\") or a season (\"monsoon\").")
+
+
 _fb = st.session_state.get("prompt_feedback")
 if _fb:
-    if _fb["changes"]:
-        _lines = "\n".join(f"- {c}" for c in _fb["changes"])
-        if _fb.pop("toast", False):
-            st.toast("Layout updated:\n" + _lines, icon="✅")
-        st.success("Prompt applied. The sidebar now shows:\n" + _lines)
-    elif _fb["recognized"]:
-        st.info("Those settings were already in place, so nothing changed.")
-    else:
-        st.warning(
-            "I could not find any layout settings in that text. Try a population (\"50k people\"), land-use shares "
-            "(\"30% parks\"), a grid (\"rotated 45 degrees\", \"spacing 150m\"), building height (\"high-rise\") "
-            "or a season (\"monsoon\")."
-        )
-    if _fb.get("llm_error"):
-        st.caption(_fb["llm_error"])
-    elif _fb.get("llm_used"):
-        st.caption("AI parsing filled in details the built-in rules did not catch.")
+    if _fb["changes"] and _fb.pop("toast", False):
+        st.toast("Layout updated:\n" + "\n".join(f"- {c}" for c in _fb["changes"]), icon="✅")
+    render_interpretation(_fb)
 
 # ---- Sidebar: three accordions --------------------------------------------
 st.sidebar.markdown('<div class="ng-side-title">Studio controls</div>', unsafe_allow_html=True)
@@ -835,12 +902,19 @@ def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, bui
     view = st.radio("Map view", ["2D Map", "3D City & Street View"], horizontal=True, key=f"{prefix}_view_mode")
     weather = compute_weather(site_gdf, nobuild_gdf, roads, parcels, buildings, season)
     realistic = False
+    theme = DEFAULT_THEME
     if view != "2D Map":
+        theme = normalize_theme(st.radio(
+            "3D Visual Theme", list(THEME_LABELS.values()), horizontal=True, key=f"{prefix}_theme",
+            help="Architectural Maquette: a clean daylight scale model on a light basemap. Dark GIS Blueprint: cool "
+                 "blue line-work on a dark basemap.",
+        ))
         realistic = st.checkbox(
             "Realistic sun & shadows (beta)", key=f"{prefix}_realistic",
-            help="Adds a deck.gl LightingEffect: a directional sun at the season's angle with real shadows and an "
-                 "ambient fill. Streamlit's built-in 3D chart cannot draw it, so this renders in pydeck's own viewer, "
-                 "which loads its scripts from the internet. The default view uses material and colour lighting.",
+            help="Adds a deck.gl LightingEffect (a directional sun at the season's angle that casts real shadows, plus an "
+                 "ambient fill). Streamlit's built-in 3D chart cannot draw it, so this renders in pydeck's own viewer, "
+                 "which loads its scripts from the internet, and it is experimental. The default view already paints "
+                 "each building's shadow on the ground.",
         )
     render_weather_banner(season, weather)
     if view == "2D Map":
@@ -851,11 +925,14 @@ def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, bui
         if season != "all":
             st.caption(f"Season view: {SEASON_LABELS[season]}. The basemap is lightly tinted to match.")
         out = st_folium(
-            fmap, height=height, use_container_width=True, returned_objects=["all_drawings"] if editable else [],
+            fmap, height=height, use_container_width=True,
+            returned_objects=["all_drawings", "last_object_clicked"] if editable else [],
             key=f"{prefix}_map_2d{suffix}_{ss.get('map_epoch', 0) if editable else 0}",
         )
         if editable:
+            handle_map_click(out)
             handle_drawings(out)
+            st.caption("Click any plot or pin on the map to open its Selected Plot Card below.")
         return
 
     def choose(preset):
@@ -875,7 +952,7 @@ def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, bui
         deck = create_3d_deck(
             site_gdf, manual_nobuild_gdf, roads, parcels, buildings, camera_preset=preset, season=season,
             auto_nobuild_gdf=auto_gdf, amenities_gdf=amenities, weather=weather, show_weather=weather is not None,
-            effects=realistic,
+            effects=realistic, theme=theme,
         )
     except Exception as exc:  # shown as guidance, not a stack trace
         st.error(f"The 3D view could not be built ({type(exc).__name__}: {exc}). The 2D map is still available.")
@@ -884,23 +961,24 @@ def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, bui
         show_html_frame(deck_html(deck), height)
     else:
         st.pydeck_chart(deck, height=height, key=f"{prefix}_deck_{preset}{suffix}")
+    pal = THEMES[theme]
     chips = [
-        ("Residential", _hex(RESIDENTIAL_COLOR)),
-        ("Commercial", _hex(COMMERCIAL_COLOR)),
-        ("Park / open space", _hex(PARK_COLOR)),
-        ("Roads", _hex(ROAD_COLOR)),
+        ("Residential (terracotta / limestone)" if theme == DEFAULT_THEME else "Residential", _hex(pal["residential"])),
+        ("Commercial (slate glass)" if theme == DEFAULT_THEME else "Commercial", _hex(pal["commercial"])),
+        ("Park / open space", _hex(pal["park"])),
+        ("Roads", _hex(pal["road"])),
         ("Street trees", _hex(STREET_TREE_CANOPY_COLORS[1])),
-        ("Hospital", _hex(CIVIC_COLORS["hospital"][0])),
-        ("Police station", _hex(CIVIC_COLORS["police"][0])),
-        ("School", _hex(CIVIC_COLORS["school"][0])),
-        ("Transit hub", _hex(CIVIC_COLORS["transit"][0])),
-        ("Utility yard / STP", _hex(CIVIC_COLORS["utility"][0])),
+        ("Hospital", _hex(pal["civic"]["hospital"][0] if theme != DEFAULT_THEME else pal["civic"]["hospital"][1])),
+        ("Police station", _hex(pal["civic"]["police"][0])),
+        ("School", _hex(pal["civic"]["school"][0])),
+        ("Transit hub", _hex(pal["civic"]["transit"][0])),
+        ("Utility yard / STP", _hex(pal["civic"]["utility"][0])),
         ("Flood podium", _hex(PODIUM_COLOR)),
         ("Bioswale corridor", _hex(BIOSWALE_COLOR)),
         ("Park gym & court", _hex(GYM_COLOR)),
         ("No-build zone", _hex(NOBUILD_LINE_COLOR)),
         ("Existing highway / river (OSM)", _hex(AUTO_NOBUILD_FILL_COLOR)),
-        ("Site boundary", _hex(SITE_LINE_COLOR)),
+        ("Site boundary", _hex(pal["site_line"])),
     ] + ([(name, _hex(color)) for name, color in weather.legend] if weather else [])
     st.markdown(
         " &nbsp; ".join(
@@ -915,8 +993,8 @@ def render_map_view(prefix, site_gdf, nobuild_gdf, analysis, roads, parcels, bui
                    f"Lighting: {SEASON_LIGHTING[season]['mood'].lower()}.")
     st.caption(
         f"{CAMERA_HELP[preset]} Drag to pan, right-drag (or Ctrl + drag) to rotate and tilt, scroll to zoom. "
-        f"Building height = floors × {FLOOR_HEIGHT_M:g} m; buildings of 5+ floors carry rooftop parapets and plant "
-        "boxes. Hover for details. Trees are illustrative, not a planting plan. "
+        f"Building height = floors × {FLOOR_HEIGHT_M:g} m. Buildings of 4+ floors stand on a 2-storey podium base with a "
+        "stepped-back tower and a roof cap; 5+ floors add rooftop parapets and plant boxes. Hover for details. Trees are illustrative, not a planting plan. "
         "Basemap tiles need an internet connection."
     )
 
@@ -1031,8 +1109,8 @@ def render_assumptions_panel():
 - These are visual aids, not hydrology, thermal or solar simulations. Lighting changes the 3D material and colour grade per
   season; the optional *Realistic sun & shadows (beta)* view adds a deck.gl directional sun with shadows.
 
-#### Net FSI / FAR
-- **Net FSI / FAR** = total gross floor area of every building (residential, commercial and civic) ÷ net
+#### Building Density (FSI) / FAR
+- **Building Density (FSI)** (Net FSI / FAR) = total gross floor area of every building (residential, commercial and civic) ÷ net
   developable area. It is a conceptual density figure, not a bylaw FAR (which is usually per plot).
 - **Green coverage** = park parcel area ÷ net developable area. **Climate score** = the mean of the
   conceptual flood-resilience, thermal-comfort and open-space-exposure scores (or the selected season's own score).
@@ -1402,9 +1480,11 @@ try:
                 {"residential_pct": residential, "commercial_pct": commercial, "park_pct": green,
                  "target_population": int(target_population), "archetype": archetype, "gym_parks": gym_parks,
                  "civic_hospitals": civic_counts["hospital"], "civic_police": civic_counts["police"],
-                 "civic_schools": civic_counts["school"]},
+                 "civic_schools": civic_counts["school"],
+                 "parcel_conversions": normalize_conversions(ss.get("parcel_conversions"))},
                 assumptions, locked_result.gdf,
             )
+            pin_messages = pin_messages + list(layout.notes)
             parcels, amenities, buildings = layout.parcels, layout.amenities, layout.buildings
             capacity = estimate_capacity(buildings, assumptions)
             metrics = evaluate_scenario(
@@ -1439,15 +1519,16 @@ def render_kpis() -> None:
     """Four-number summary strip under the map."""
     k1, k2, k3, k4 = st.columns(4)
     if metrics is None:
-        for col, label in zip((k1, k2, k3, k4), ("Est. Population", "Net FSI / FAR", "Green Coverage", "Climate Score")):
+        for col, label in zip((k1, k2, k3, k4), ("Est. Population", "Building Density (FSI)", "Green Coverage", "Climate Score")):
             col.metric(label, "–", help="Shown once the land-use shares add up to 100%.")
         return
     net = analysis.net_area_m2
     green_pct = 100.0 * float(parcels.loc[parcels["land_use"] == "park", "area_m2"].sum()) / net if net > 0 else 0.0
     k1.metric("Est. Population", f"{capacity.population:,}", delta=f"{metrics.population.delta_pct:+.1f}% vs target",
               help="Conceptual capacity from residential floor area and household size.")
-    k2.metric("Net FSI / FAR", f"{floor_area_ratio(buildings, net):.2f}",
-              help="Gross floor area of every building (civic included) / net developable area.")
+    k2.metric("Building Density (FSI)", f"{floor_area_ratio(buildings, net):.2f}×",
+              help="Floor Space Index (also called FAR): the floor area of every building, civic included, divided by "
+                   "the buildable land. 1.0× means the floors add up to the same area as the land.")
     k3.metric("Green Coverage", f"{green_pct:.1f}%", help="Park parcels / net developable area.")
     k4.metric("Climate Score", f"{climate_score(seasonal, season):.0f} / 100",
               help="Conceptual: the mean of the flood-resilience, thermal-comfort and open-space-exposure scores, "
@@ -1487,6 +1568,121 @@ def render_far_breakdown() -> None:
         b3.metric("Residential blocks on flood podium", am["podium_buildings"])
 
 
+# ---- Plot & Parcel Inspector -----------------------------------------------------------------------------
+def _badge(status: str, label: str) -> str:
+    fg, bg = STATUS_COLORS[status]
+    return f'<span class="ng-badge" style="color:{fg};background:{bg}">{_esc(label)}</span>'
+
+
+def _indicator_card(ind, second_color: str) -> str:
+    bar = ""
+    if ind.bar is not None:
+        first, second = ind.bar
+        bar = (f'<div class="ng-bar"><span style="width:{max(0.0, min(100.0, first)):.1f}%;background:#94a3b8"></span>'
+               f'<span style="width:{max(0.0, min(100.0, second)):.1f}%;background:{second_color}"></span></div>')
+    return (f'<div class="ng-card" title="{_esc(ind.help)}"><div class="ng-card-label">{_esc(ind.label)}</div>'
+            f'<div class="ng-card-value">{_esc(ind.value)}</div>{_badge(ind.status, ind.status_label)}{bar}'
+            f'<div class="ng-card-meaning">{_esc(ind.meaning)}</div></div>')
+
+
+def render_inspector() -> None:
+    """Three plain-English indicators with status badges: density, open ground vs built, rainwater absorption."""
+    st.subheader("Plot & Parcel Inspector")
+    if metrics is None or buildings is None or seasonal is None:
+        st.caption("Shown once the land-use shares add up to 100%.")
+        return
+    net = analysis.net_area_m2
+    cards = [
+        (density_indicator(floor_area_ratio(buildings, net)), "#16a34a"),
+        (open_ground_indicator(buildings, net), "#22c55e"),
+        (rain_absorption_indicator(seasonal["monsoon"].metrics["impervious_ratio_pct"]), "#22c55e"),
+    ]
+    for col, (ind, color) in zip(st.columns(3), cards):
+        col.markdown(_indicator_card(ind, color), unsafe_allow_html=True)
+    st.caption("Hover a card for a plain-language explanation. Badges are conceptual rules of thumb: Good, Moderate or "
+               "High Risk. In the open-ground and rainwater bars, grey is built or paved and green is open or permeable.")
+
+
+PIN_FROM_CONVERT = {"Hospital": "Hospital", "Police Station": "Police/Fire Station", "School": "School",
+                    "Commercial": "Landmark Tower (12 floors)", "Park + Gym": "Park Pocket", "No-Build": "No-Build Zone"}
+CONVERT_PLACEHOLDER = "Convert Plot To..."
+
+
+def _convert_box(help_text: str):
+    return st.selectbox(CONVERT_PLACEHOLDER, [CONVERT_PLACEHOLDER, *CONVERT_OPTIONS],
+                        key=f"plot_convert_{ss.get('convert_epoch', 0)}", help=help_text)
+
+
+def render_plot_card() -> None:
+    """The Selected Plot Card for the plot or pin last clicked on the 2D map, with the Convert Plot To... dropdown."""
+    sel = ss.get("selected_plot")
+    if not sel:
+        st.caption("Click any plot or pin on the 2D map to see its details here and convert it.")
+        return
+    if sel["kind"] == "pin":
+        pins_now = ss.get("manual_pins") or []
+        if sel.get("index") is None or sel["index"] >= len(pins_now):
+            ss["selected_plot"] = None
+            return
+        pin = pins_now[sel["index"]]
+        brush = BRUSHES[pin["brush"]]
+        st.markdown('<div class="ng-plot"><h4>Selected Plot Card: placed structure</h4></div>', unsafe_allow_html=True)
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Structure", brush.label)
+        c2.metric("Footprint", f"{brush.width_m:g} × {brush.depth_m:g} m")
+        c3.metric("Floors", brush.floors if brush.floors else "–")
+        choice = _convert_box("Switches this placed structure to another type. Residential removes the pin and "
+                              "returns the spot to the generated layout.")
+        if st.button("Remove this pin", key="plot_remove_pin"):
+            ss["manual_pins"] = [p for i, p in enumerate(pins_now) if i != sel["index"]]
+            ss["selected_plot"] = None
+            _bump_map()
+            st.rerun()
+        if choice != CONVERT_PLACEHOLDER:
+            if choice == "Residential":
+                ss["manual_pins"] = [p for i, p in enumerate(pins_now) if i != sel["index"]]
+                ss["selected_plot"] = None
+            else:
+                pins_now[sel["index"]] = {**pin, "brush": PIN_FROM_CONVERT[choice]}
+                ss["manual_pins"] = list(pins_now)
+            ss["convert_epoch"] = ss.get("convert_epoch", 0) + 1
+            _bump_map()
+            st.rerun()
+        return
+    row = find_parcel(parcels, sel["lon"], sel["lat"]) if parcels is not None else None
+    if row is None:
+        st.info("That spot is a road or lies outside the plots. Click inside a plot to select it.")
+        return
+    card = plot_card(row, buildings, assumptions)
+    st.markdown(f'<div class="ng-plot"><h4>Selected Plot Card: plot {card.parcel_id}</h4></div>', unsafe_allow_html=True)
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Area", f"{card.area_m2:,.0f} m²")
+    c2.metric("Zone type", card.zone)
+    c3.metric("Allowed floors", card.allowed_floors)
+    c4.metric("Est. residents", f"{card.residents:,}" if card.land_use == "residential" else "–",
+              help="Conceptual: floor area × efficiency ÷ area per household × household size.")
+    c5.metric("Est. jobs", f"{card.jobs:,}" if card.land_use in ("commercial", "civic") else "–",
+              help="Conceptual: floor area × efficiency ÷ 20 m² per job.")
+    if card.note:
+        st.caption(card.note)
+    locked = row.get("locked") if hasattr(row, "get") else False
+    if locked is True or (locked == 1 and locked == locked):
+        st.caption("This plot is a placed structure: remove or change its pin instead.")
+        return
+    choice = _convert_box("Changes just this plot and rebuilds the layout around it. Park + Gym gets paths and a gym "
+                          "court when the plot is large enough. Hospital, Police Station and School use the standard "
+                          "civic building for that facility.")
+    n_conv = len(normalize_conversions(ss.get("parcel_conversions")))
+    if choice != CONVERT_PLACEHOLDER:
+        ss["parcel_conversions"] = set_conversion(ss.get("parcel_conversions"), sel["lon"], sel["lat"], choice, parcels)
+        ss["convert_epoch"] = ss.get("convert_epoch", 0) + 1
+        st.rerun()
+    if n_conv:
+        if st.button(f"Undo all {n_conv} plot conversion{'s' if n_conv != 1 else ''}", key="plot_undo_conversions"):
+            ss["parcel_conversions"] = []
+            st.rerun()
+
+
 # ---- The three tabs --------------------------------------------------------------------------------------
 tab_canvas, tab_compare, tab_civil = st.tabs(["Live Canvas & KPIs", "Scenario Comparison", "Civil & FAR Breakdown"])
 
@@ -1505,7 +1701,9 @@ with tab_canvas:
                 st.warning(note, icon="📍")
     render_map_view("single", site_gdf, nobuild_gdf, analysis, roads, parcels, buildings, season=season,
                     amenities=amenities, pins=pins, editable=True)
+    render_plot_card()
     render_kpis()
+    render_inspector()
     st.caption(
         f"Area computed in EPSG:{analysis.utm_epsg}. Roads: {road_pattern}, {road_spacing} m spacing at {road_angle}°. "
         "Pick an architect brush in the sidebar, then use the marker tool on the 2D map to place a structure."

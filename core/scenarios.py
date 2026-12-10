@@ -9,6 +9,7 @@ import geopandas as gpd
 
 import pandas as pd
 
+from core.parcel_edits import apply_parcel_conversions
 from core.archetypes import (
     ARCHETYPE_LABELS,
     ARCHETYPE_SUMMARIES,
@@ -205,6 +206,7 @@ class Layout:
     buildings: gpd.GeoDataFrame
     targets: dict  # residential / commercial / park percentages (park raised to cover a riparian buffer)
     riparian_m: float
+    notes: list = field(default_factory=list)  # e.g. plot conversions that could not be applied
 
 
 def generate_layout(
@@ -231,6 +233,7 @@ def generate_layout(
     )
     if archetype == "tod":
         parcels = ensure_transit_hub(parcels, roads, site_gdf, nobuild_gdf)
+    parcels, conversion_notes = apply_parcel_conversions(parcels, inputs.get("parcel_conversions"))
     amenities = generate_park_amenities(parcels) if inputs.get("gym_parks", True) else generate_park_amenities(None)
     if archetype == "sponge":
         swales = bioswale_corridors(parcels, site_gdf, nobuild_gdf)
@@ -247,7 +250,7 @@ def generate_layout(
         rest = total_t - targets["park"]
         targets = {"park": 100.0 * forced,
                    **{k: (100.0 * (1.0 - forced) * targets[k] / rest if rest > 0 else 0.0) for k in ("residential", "commercial")}}
-    return Layout(parcels, amenities, buildings, targets, band)
+    return Layout(parcels, amenities, buildings, targets, band, conversion_notes)
 
 
 def archetype_metrics(buildings: gpd.GeoDataFrame, parcels: gpd.GeoDataFrame, amenities: gpd.GeoDataFrame | None,
